@@ -1,0 +1,36 @@
+[project]
+name = "modserve"
+version = "0.1.0"
+description = "Deploy any Hugging Face model as a private OpenAI-compatible API on Modal"
+requires-python = ">=3.10"
+dependencies = [
+    "modal>=0.70",
+    "rich>=13.0",
+    "huggingface-hub>=0.20",
+    "headroom-ai>=0.1.0",
+]
+authors = [
+    {name = "modserve"},
+]
+
+[project.scripts]
+modserve = "src.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-m 'not e2e'"
+markers = [
+    "e2e: marks end-to-end tests that deploy to Modal (skipped by default)",
+]
