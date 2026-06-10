@@ -14,19 +14,24 @@ class TestCheckModal:
 
 
 class TestEnsureAuth:
-    def test_ensure_auth_with_token_file(self, mock_shutil_which, mock_token_file):
+    def test_ensure_auth_with_token_json(self, mock_shutil_which, mock_token_file):
         mock_shutil_which(cmd_exists=True)
-        mock_token_file(exists=True)
+        mock_token_file(token_json=True)
+        assert ensure_auth() is True
+
+    def test_ensure_auth_with_token_toml(self, mock_shutil_which, mock_token_file):
+        mock_shutil_which(cmd_exists=True)
+        mock_token_file(token_json=False, token_toml=True)
         assert ensure_auth() is True
 
     def test_ensure_auth_with_env_var(self, mock_shutil_which, mock_token_file):
         mock_shutil_which(cmd_exists=True)
-        mock_token_file(exists=False, env_token=True)
+        mock_token_file(token_json=False, env_token=True)
         assert ensure_auth() is True
 
     def test_ensure_auth_not_authenticated(self, mock_shutil_which, mock_token_file):
         mock_shutil_which(cmd_exists=True)
-        mock_token_file(exists=False, env_token=False)
+        mock_token_file(token_json=False, env_token=False)
         assert ensure_auth() is False
 
     def test_ensure_auth_no_modal_cli(self, mock_shutil_which):

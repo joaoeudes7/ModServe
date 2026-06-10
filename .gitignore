@@ -10,3 +10,5 @@ dist/
 .ruff_cache/
 *.log
 .DS_Store
+.modal/
+.modal.toml

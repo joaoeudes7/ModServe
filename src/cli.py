@@ -64,8 +64,9 @@ def check_modal() -> bool:
 def ensure_auth() -> bool:
     if not check_modal():
         return False
-    token_file = os.path.expanduser("~/.modal/token.json")
-    if not os.path.exists(token_file) and not os.environ.get("MODAL_TOKEN_ID"):
+    token_json = os.path.expanduser("~/.modal/token.json")
+    token_toml = os.path.expanduser("~/.modal.toml")
+    if not os.path.exists(token_json) and not os.path.exists(token_toml) and not os.environ.get("MODAL_TOKEN_ID"):
         print("  Modal not authenticated.")
         print("  Run:  modserve auth")
         print("  Or:   export MODAL_TOKEN_ID=...")

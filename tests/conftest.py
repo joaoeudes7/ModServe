@@ -23,12 +23,14 @@ def mock_shutil_which(monkeypatch):
 
 @pytest.fixture
 def mock_token_file(monkeypatch):
-    def _mock(exists: bool = True, env_token: bool = False):
+    def _mock(token_json: bool = True, token_toml: bool = False, env_token: bool = False):
         real_exists = os.path.exists
 
         def _exists(path):
             if ".modal/token.json" in str(path):
-                return exists
+                return token_json
+            if ".modal.toml" in str(path):
+                return token_toml
             return real_exists(path)
 
         monkeypatch.setattr(os.path, "exists", _exists)
