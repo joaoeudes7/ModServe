@@ -1,0 +1,24 @@
+[project]
+name = "modserve"
+version = "0.1.0"
+description = "Deploy any Hugging Face model as a private OpenAI-compatible API on Modal"
+requires-python = ">=3.10"
+dependencies = [
+    "modal>=0.70",
+    "rich>=13.0",
+    "huggingface-hub>=0.20",
+]
+authors = [
+    {name = "modserve"},
+]
+
+[project.scripts]
+modserve = "src.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
