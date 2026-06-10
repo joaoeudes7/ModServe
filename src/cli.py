@@ -1,4 +1,5 @@
 import argparse
+import collections
 import json
 import math
 import os
@@ -10,9 +11,8 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
 
-MODAL_ROOT = pathlib.Path(__file__).parent / "modal_llm.py"
+MODAL_ROOT = pathlib.Path(__file__).parent / "app.py"
 APP_NAME = "modserve"
 
 GPU_TIERS = {
@@ -74,6 +74,11 @@ def ensure_auth() -> bool:
     return True
 
 
+def get_sessions():
+    import modal
+    return modal.Dict.from_name("llm-sessions", create_if_missing=True)
+
+
 def get_workspace() -> str:
     try:
         import modal
@@ -97,10 +102,10 @@ def estimate_model_params(model_id: str, hf_token: str = "") -> dict:
     from huggingface_hub import hf_hub_download
 
     try:
-        config_path = hf_hub_download(model_id, "config.json", token=hf_token or None)
+        config_path = hf_hub_download(model_id, "config.json", token=hf_token or None, force_download=True)
         with open(config_path) as f:
             config = json.load(f)
-    except Exception as e:
+    except (OSError, json.JSONDecodeError) as e:
         return {"params_b": None, "error": str(e)}
 
     hidden = config.get("hidden_size") or config.get("d_model") or 0
@@ -178,7 +183,7 @@ def get_idle_seconds() -> float:
 def live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sleep=False):
     start = time.time()
     killed = [False]
-    output_buffer = []
+    output_buffer: collections.deque[str] = collections.deque(maxlen=5000)
     gpu_cache = "?"
     throughput = "?"
     download_pct = "?"
@@ -230,34 +235,63 @@ def live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sl
     )
     gpu_task = gpu_progress.add_task("", total=100)
     last_parse = 0.0
+    last_remote_sync = 0.0
+    import modal as _modal
 
     with Live(refresh_per_second=4, screen=True) as live:
         while proc.poll() is None:
             now = time.time()
             elapsed = now - start
+            # ── Remote sync: pull remaining time from container ──
+            if now - last_remote_sync > 30:
+                last_remote_sync = now
+                try:
+                    _d = _modal.Dict.from_name("llm-sessions", create_if_missing=True)
+                    _c = _d.get(sid, {})
+                    _r = _c.get("remaining_seconds")
+                    if _r is not None:
+                        remaining = _r
+                        elapsed = timeout_secs - remaining
+                except (OSError, _modal.exception.ApiError):
+                    pass
             remaining = max(0, timeout_secs - elapsed)
+
             main_progress.update(main_task, completed=elapsed)
 
-            # ── Sleep detection ────────────────────────────
+            # ── Sleep detection (pause/resume) ────────────
             if not ignore_sleep and last_render > 0:
                 gap = now - last_render
                 if gap > 5:
-                    die(f"System suspended ({gap:.0f}s gap). Cancelling session...")
+                    paused_since = time.time()
+                    print(f"\n  ⏸ System suspended ({gap:.0f}s). Paused (Ctrl+C to stop)...")
+                    while proc.poll() is None:
+                        check = time.time()
+                        time.sleep(1)
+                        if time.time() - check <= 2:
+                            break
+                    else:
+                        die("Session ended during suspend.")
+                    suspended = time.time() - paused_since
+                    print(f"  ▶ Resumed after {suspended:.0f}s.")
+                    last_render = time.time()
+                    continue
             last_render = now
 
             # ── Idle detection (every 30s) ─────────────────
             if not ignore_sleep and now - last_idle_check > 30:
                 last_idle_check = now
                 idle = get_idle_seconds()
-                if idle > 300:
+                if idle < 60:
+                    idle_warned = 0.0
+                elif idle > 600 and idle_warned == 0.0:
+                    idle_warned = time.time()
+                elif idle > 600 and idle_warned > 0 and time.time() - idle_warned > 120:
                     die(f"System idle for {int(idle)}s. Cancelling session...")
-                elif idle > 120 and not idle_warned:
-                    idle_warned = True
 
             # ── Parse vLLM logs ────────────────────────────
             if now - last_parse >= 5:
                 last_parse = now
-                for line in reversed(output_buffer[-200:]):
+                for line in reversed(list(output_buffer)[-200:]):
                     m = re.search(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%", line)
                     if m:
                         gpu_cache = m.group(1)
@@ -282,7 +316,7 @@ def live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sl
             table.add_row("Remaining", f"[bold]{fmt(int(remaining))}[/]" if remaining > 0 else "[red]0:00:00[/]")
             table.add_row("Elapsed", f"[dim]{fmt(int(elapsed))}[/]")
             if not ignore_sleep:
-                table.add_row("Sleep", "[dim]auto-cancel on sleep[/]")
+                table.add_row("Sleep", "[dim]pause on sleep[/]")
             if download_pct != "?":
                 table.add_row("Download", f"{download_pct}%")
             if throughput != "?":
@@ -302,10 +336,7 @@ def live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sl
             live.update(grid)
             time.sleep(0.25)
 
-        # proc finished
-        if not killed[0]:
-            killed[0] = True
-            proc.wait()
+        return killed[0]
 
 
 def cmd_auth(args):
@@ -316,7 +347,7 @@ def cmd_deploy(args):
     if not ensure_auth():
         sys.exit(1)
     label = f" (suffix: {args.suffix})" if args.suffix else ""
-    print(f"  Deploying modal_llm.py{label}...")
+    print(f"  Deploying app.py{label}...")
     path = str(MODAL_ROOT)
     env = os.environ.copy()
     if args.suffix:
@@ -331,6 +362,7 @@ def cmd_run(args):
     engine_name = args.engine
     model_name = args.model or ""
     gguf_model = args.gguf_model or ""
+    gguf_filename = ""
 
     if engine_name == "vllm":
         if not model_name:
@@ -340,6 +372,8 @@ def cmd_run(args):
         if not gguf_model:
             print("  --gguf-model is required with --engine llamacpp")
             sys.exit(1)
+        if ":" in gguf_model:
+            gguf_model, gguf_filename = gguf_model.split(":", 1)
         model_name = model_name or gguf_model
 
     gpu_tier = args.gpu.upper() if args.gpu else ""
@@ -348,17 +382,16 @@ def cmd_run(args):
         print(f"  Options: {', '.join(GPU_TIERS.keys())}")
         sys.exit(1)
 
+    args.ignore_sleep = args.ignore_sleep or args.keep_alive
     sid = args.session or "current"
     timeout_secs = parse_duration(args.timeout)
     hf_token = args.hf_token or ""
     api_key = args.api_key or ""
 
-    info = {"params_b": None}
-    if engine_name == "vllm" and model_name:
-        print(f"  Checking model size...")
-        info = estimate_model_params(model_name, hf_token)
-        if info["params_b"] is not None:
-            print(f"  Params: ~{info['params_b']}B ({info['model_type']})")
+    print(f"  Checking model size...")
+    info = estimate_model_params(model_name, hf_token)
+    if info["params_b"] is not None:
+        print(f"  Params: ~{info['params_b']}B ({info['model_type']})")
 
     if not gpu_tier:
         if info["params_b"] is not None:
@@ -392,8 +425,7 @@ def cmd_run(args):
         except EOFError:
             pass
 
-    import modal
-    sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)
+    sessions = get_sessions()
     sessions[sid] = {
         "model_id": model_name,
         "hf_token": hf_token,
@@ -403,6 +435,7 @@ def cmd_run(args):
         "suffix": args.suffix or "",
         "engine": engine_name,
         "gguf_model": gguf_model,
+        "gguf_filename": gguf_filename,
     }
 
     ws = get_workspace()
@@ -451,11 +484,14 @@ def cmd_run(args):
     if parsed_url:
         url = f"{parsed_url}?s={sid}"
 
-    live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sleep=args.ignore_sleep)
+    user_cancelled = live_dashboard(
+        sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sleep=args.ignore_sleep
+    )
 
     try:
-        del sessions[sid]
-    except Exception:
+        if not user_cancelled:
+            del sessions[sid]
+    except KeyError:
         pass
 
 
@@ -463,8 +499,7 @@ def cmd_ps(args):
     if not ensure_auth():
         sys.exit(1)
 
-    import modal
-    sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)
+    sessions = get_sessions()
     keys = list(sessions.keys())
 
     if not keys:
@@ -481,20 +516,19 @@ def cmd_ps(args):
         ws = get_workspace()
         url = make_url(ws, gpu, k, suffix, engine)
         tag = f"[{suffix}]" if suffix else ""
-        print(f"  {k:20s}  {model:40s}  {gpu:6s}  {engine:8s}  {str(timeout)+'s':8s}  {url}  {tag}")
+        print(f"  {str(k):20s}  {str(model):40s}  {str(gpu):6s}  {str(engine):8s}  {str(timeout)+'s':8s}  {url}  {tag}")
 
 
 def cmd_cancel(args):
     if not ensure_auth():
         sys.exit(1)
 
-    import modal
     sid = args.session or "current"
-    sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)
+    sessions = get_sessions()
     try:
         del sessions[sid]
         print(f"  Session '{sid}' cancelled.")
-    except Exception:
+    except KeyError:
         print(f"  Session '{sid}' not found.")
 
 
@@ -502,9 +536,9 @@ def cmd_open(args):
     if not ensure_auth():
         sys.exit(1)
 
-    import modal, webbrowser
+    import webbrowser
     sid = args.session or "current"
-    sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)
+    sessions = get_sessions()
     c = sessions.get(sid, {})
     gpu = c.get("gpu", "T4")
     suffix = c.get("suffix", "")
@@ -525,6 +559,7 @@ Examples:
   %(prog)s run --model mistralai/Mistral-7B-Instruct-v0.3 --timeout 2h
   %(prog)s run --model meta-llama/Llama-3.2-3B-Instruct --timeout 30m --gpu L4
   %(prog)s run --engine llamacpp --gguf-model Qwen/Qwen2.5-7B-Instruct-GGUF --timeout 2h
+  %(prog)s run --engine llamacpp --gguf-model w-ahmad/Qwopus3.5-9B-Coder-MTP-GGUF-MoQ:MoQ-Quants/MoQ-4.4.gguf --timeout 2h
   %(prog)s run --model mistralai/Mistral-7B-Instruct-v0.3 --timeout 2h --keep-alive
 
 First time? Run:  %(prog)s auth
@@ -550,7 +585,7 @@ First time? Run:  %(prog)s auth
     run_parser.add_argument("--engine", choices=["vllm", "llamacpp"], default="vllm",
                             help="Inference engine (default: vllm)")
     run_parser.add_argument("--gguf-model", default="",
-                            help="GGUF model repo or path (required with --engine llamacpp)")
+                            help="GGUF model repo (or repo:filename) — required with --engine llamacpp")
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
     run_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     run_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")

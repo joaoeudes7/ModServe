@@ -1,4 +1,17 @@
+import pathlib
+
 import modal
+
+VLLM_IMAGE = "vllm/vllm-openai:v0.8.3"
+LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:b5039-cuda"
+
+
+def _bundle_src(img: modal.Image) -> modal.Image:
+    return img.add_local_dir(
+        pathlib.Path(__file__).parent,
+        "/root",
+        ignore=["*.pyc", "__pycache__"],
+    )
 
 
 class VllmEngine:
@@ -6,9 +19,9 @@ class VllmEngine:
     shutdown_pattern = "vllm.entrypoints"
 
     def image(self) -> modal.Image:
-        return modal.Image.from_registry("vllm/vllm-openai:latest")
+        return _bundle_src(modal.Image.from_registry(VLLM_IMAGE))
 
-    def serve_cmd(self, model: str, api_key: str = "") -> list[str]:
+    def serve_cmd(self, model: str, api_key: str = "", filename: str = "") -> list[str]:
         cmd = [
             "vllm", "serve", model,
             "--host", "0.0.0.0",
@@ -31,19 +44,20 @@ class LlamaCppEngine:
     shutdown_pattern = "llama-server"
 
     def image(self) -> modal.Image:
-        return modal.Image.from_registry(
-            "ghcr.io/ggml-org/llama.cpp:server-cuda",
-            add_python="3.12",
+        return _bundle_src(
+            modal.Image.from_registry(LLAMACPP_IMAGE, add_python="3.12")
         )
 
-    def serve_cmd(self, model: str, api_key: str = "") -> list[str]:
-        if model.startswith("/") or model.startswith(".") or ":" in model:
-            model_flag = "-m"
-        else:
-            model_flag = "-hf"
+    def serve_cmd(self, model: str, api_key: str = "", filename: str = "") -> list[str]:
+        _is_local = model.startswith("/") or model.startswith(".") or model.startswith("~")
+        model_flag = "-m" if _is_local else "-hf"
         cmd = [
             "/app/llama-server",
             model_flag, model,
+        ]
+        if not _is_local and filename:
+            cmd += ["--hf-filename", filename]
+        cmd += [
             "--host", "0.0.0.0",
             "--port", "8000",
             "-ngl", "999",
