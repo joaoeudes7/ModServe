@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-MODAL_ROOT = pathlib.Path(__file__).parent / "app.py"
+MODAL_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app.py"
 APP_NAME = "modserve"
 
 GPU_TIERS = {
@@ -462,7 +462,7 @@ def cmd_run(args):
         return
 
     modal_file = str(MODAL_ROOT)
-    cmd = ["modal", "run", f"{modal_file}::{gpu_cls}.v1", "--s", sid]
+    cmd = ["modal", "serve", modal_file]
 
     env = os.environ.copy()
     if args.suffix:
@@ -475,18 +475,15 @@ def cmd_run(args):
         text=True,
     )
 
-    parsed_url = None
+    serve_url = make_url(ws, gpu_tier, sid, args.suffix, engine_name).replace(".modal.run", "-dev.modal.run")
+    dash_url = None
     for line in proc.stdout:
         print(line, end="", file=sys.stderr)
-        if m := re.search(r"https://[\w.-]+\.modal\.run", line):
-            parsed_url = m.group(0)
-            break
-
-    if parsed_url:
-        url = f"{parsed_url}?s={sid}"
+        if not dash_url and (m := re.search(r"https://modal\.com/apps/\S+", line)):
+            dash_url = m.group(0)
 
     user_cancelled = live_dashboard(
-        sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sleep=args.ignore_sleep
+        sid, timeout_secs, proc, serve_url, model_name, gpu_tier, ignore_sleep=args.ignore_sleep
     )
 
     try:
