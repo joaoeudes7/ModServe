@@ -3,7 +3,7 @@ import pathlib
 import modal
 
 VLLM_IMAGE = "vllm/vllm-openai:v0.8.3"
-LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:b5039-cuda"
+LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"
 
 
 def _bundle_src(img: modal.Image) -> modal.Image:
