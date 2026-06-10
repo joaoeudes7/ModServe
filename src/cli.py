@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import collections
 import json
@@ -5,23 +7,76 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
+from typing import Any
 
 MODAL_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app.py"
 APP_NAME = "modserve"
+DEFAULT_SESSION_ID = "current"
+DEFAULT_GPU = "T4"
+DEFAULT_TIMEOUT = "1h"
+DEFAULT_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
+DEFAULT_CTX_SIZE = 220000
+DEFAULT_TIMEOUT_SECS = 3600
+DEFAULT_CACHE_TYPE_K = "turbo4"
+DEFAULT_CACHE_TYPE_V = "turbo4"
+GGUF_VRAM_GB_PER_BILLION_PARAMS = 0.75
+GGUF_RUNTIME_OVERHEAD_GB = 2.0
+OUTPUT_BUFFER_LINES = 5000
+LOG_PARSE_WINDOW = 200
+REMOTE_SYNC_INTERVAL = 30
+LOG_PARSE_INTERVAL = 5
+_LOG_PARSE_SHORT_INTERVAL = 2
+_ERROR_CONTEXT_LINES = 10
+
+_ERROR_PATTERNS: list[tuple[str, str]] = [
+    (r"FileNotFoundError:.*", "Binary not found"),
+    (r"Runner failed with exception", "Modal runtime crashed"),
+    (r"Runner terminated", "Server process killed (OOM or segfault)"),
+    (r"CUDA error: out of memory", "GPU out of memory (OOM)"),
+    (r"failed to download model", "Model download failed"),
+    (r"No such file or directory", "File not found"),
+    (r"CUDA out of memory", "GPU out of memory (OOM)"),
+    (r"cudaMalloc failed: out of memory", "GPU out of memory (OOM)"),
+    (r"failed to fit params to free device memory", "GPU out of memory (OOM)"),
+    (r"failed to allocate.*buffer", "GPU out of memory (OOM)"),
+    (r"ggml_cuda_error", "CUDA backend error"),
+    (r"error:\s+failed to", "Server error"),
+]
+RENDER_INTERVAL = 0.25
+SUSPEND_GAP_SECONDS = 5
+IDLE_RESET_SECONDS = 60
+IDLE_CANCEL_SECONDS = 600
+IDLE_WARN_GRACE_SECONDS = 120
+PROCESS_EXIT_TIMEOUT = 5
+IOREG_TIMEOUT = 2
+EXIT_LOG_TAIL_LINES = 40
+AUTH_LOGO = """
+     ▟█▀▀▀▀▜▖  ▗█▛▀▀▀▀▙
+    ▟▘▝▙    ▜▖▗▛ ▜▖   ▝▙
+   ▟▘  ▝▙▄▄▄▄█▛   ▜▖   ▝▙
+  ▟▘   ▟▘   ▗▛▜▖   ▜▖   ▝▙
+ ▟▘   ▟▘   ▗▛  ▜▖   ▜▖   ▝▙
+▟▘   ▟▘   ▗▛    ▜▖   ▜▄▄▄▄▟▙
+▝▙  ▟▘   ▗▛      ▜▖ ▗▛    ▟▘
+ ▝▙▟▘   ▗▛        ▜▄▛    ▟▘
+  ▝▀▀▀▀▀▀          ▀▀▀▀▀▀▘
+""".strip("\n")
 
 GPU_TIERS = {
-    "T4":         {"vram": 16, "cost_per_hour": 0.50, "rank": 1},
-    "L4":         {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
-    "A10G":       {"vram": 24, "cost_per_hour": 1.20, "rank": 3},
-    "A100":       {"vram": 40, "cost_per_hour": 2.50, "rank": 4},
-    "A100-80GB":  {"vram": 80, "cost_per_hour": 3.00, "rank": 5},
-    "H100":       {"vram": 80, "cost_per_hour": 4.00, "rank": 6},
+    "T4": {"vram": 16, "cost_per_hour": 0.50, "rank": 1},
+    "L4": {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
+    "A10G": {"vram": 24, "cost_per_hour": 1.20, "rank": 3},
+    "A100": {"vram": 40, "cost_per_hour": 2.50, "rank": 4},
+    "A100-80GB": {"vram": 80, "cost_per_hour": 3.00, "rank": 5},
+    "H100": {"vram": 80, "cost_per_hour": 4.00, "rank": 6},
 }
 
 GPU_CLASS_MAP = {
@@ -34,23 +89,119 @@ GPU_CLASS_MAP = {
 }
 
 
-def parse_duration(s: str) -> int:
-    s = s.strip().lower()
-    if s.endswith("d"):
-        return int(s[:-1]) * 86400
-    if s.endswith("h"):
-        return int(s[:-1]) * 3600
-    if s.endswith("m"):
-        return int(s[:-1]) * 60
-    if s.endswith("s"):
-        return int(s[:-1])
-    return int(s)
+@dataclass(frozen=True)
+class ModelSelection:
+    model_name: str
+    gguf_model: str
+    gguf_filename: str
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    sid: str
+    model_id: str
+    hf_token: str
+    api_key: str
+    timeout_secs: int
+    gpu_tier: str
+    suffix: str
+    gguf_model: str
+    gguf_filename: str
+    port: int = 8080
+    ctx_size: int = DEFAULT_CTX_SIZE
+    ctk: str = DEFAULT_CACHE_TYPE_K
+    ctv: str = DEFAULT_CACHE_TYPE_V
+    headroom: bool = True
+
+    def to_session_payload(self) -> dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "hf_token": self.hf_token,
+            "api_key": self.api_key,
+            "timeout": self.timeout_secs,
+            "gpu": self.gpu_tier,
+            "suffix": self.suffix,
+            "gguf_model": self.gguf_model,
+            "gguf_filename": self.gguf_filename,
+            "port": self.port,
+            "ctx_size": self.ctx_size,
+            "ctk": self.ctk,
+            "ctv": self.ctv,
+            "headroom": self.headroom,
+        }
+
+
+@dataclass
+class DashboardState:
+    start: float
+    hourly_cost: float
+    last_render: float
+    last_idle_check: float = 0.0
+    last_parse: float = 0.0
+    last_remote_sync: float = 0.0
+    idle_warned_at: float = 0.0
+    gpu_cache: str = "?"
+    throughput: str = "?"
+    download_pct: str = "?"
+    modal_run_id: str = "?"
+
+
+@dataclass
+class ProcessFailure(RuntimeError):
+    returncode: int
+    log_tail: list[str]
+
+    def format_message(self) -> str:
+        lines = [f"modal serve exited with code {self.returncode}."]
+        if self.log_tail:
+            lines.append("Last logs:")
+            lines.extend(line.rstrip("\n") for line in self.log_tail)
+        return "\n".join(lines)
+
+
+def parse_duration(value: str) -> int:
+    value = value.strip().lower()
+    if value.endswith("d"):
+        num = int(value[:-1])
+        multiplier = 86400
+    elif value.endswith("h"):
+        num = int(value[:-1])
+        multiplier = 3600
+    elif value.endswith("m"):
+        num = int(value[:-1])
+        multiplier = 60
+    elif value.endswith("s"):
+        num = int(value[:-1])
+        multiplier = 1
+    else:
+        num = int(value)
+        multiplier = 1
+    if num <= 0:
+        raise ValueError(f"Duration must be positive: {value}")
+    return num * multiplier
+
+
+def parse_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def parse_ctx_size(value: str) -> int:
+    value = value.strip().lower()
+    if value.endswith("k"):
+        return int(value[:-1]) * 1000
+    return int(value)
 
 
 def fmt(secs: int) -> str:
-    h, r = divmod(secs, 3600)
-    m, s = divmod(r, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
+    hours, remainder = divmod(secs, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def check_modal() -> bool:
@@ -77,397 +228,486 @@ def ensure_auth() -> bool:
 
 def get_sessions():
     import modal
+
     return modal.Dict.from_name("llm-sessions", create_if_missing=True)
 
 
 def get_workspace() -> str:
     try:
         import modal
+
         return modal.config._profile.active_workspace or "ws"
     except Exception:
         return "ws"
 
 
-def gpu_url_name(gpu: str, engine: str = "vllm") -> str:
-    gpu_part = GPU_CLASS_MAP.get(gpu, gpu.lower().replace("-", "_"))
-    return f"{gpu_part}_{engine}"
+def gpu_url_name(gpu: str) -> str:
+    return GPU_CLASS_MAP.get(gpu, gpu.lower().replace("-", "_"))
 
 
-def make_url(ws: str, gpu: str, sid: str, suffix: str = "", engine: str = "vllm") -> str:
-    gpu_cls = gpu_url_name(gpu, engine)
+_ROUTING_REGION = os.environ.get("MODSERVE_REGION", "us-east")
+
+
+def _modal_domain(ws: str, gpu: str, suffix: str, dev: bool) -> str:
+    gpu_cls = gpu_url_name(gpu)
     app_name = f"llm-{suffix}" if suffix else "llm"
-    return f"https://{ws}--{app_name}-{gpu_cls}-v1.modal.run?s={sid}"
+    dev_part = "-dev" if dev else ""
+    return f"https://{ws}--{app_name}-{gpu_cls}{dev_part}.{_ROUTING_REGION}.modal.direct"
 
 
-def estimate_model_params(model_id: str, hf_token: str = "") -> dict:
-    from huggingface_hub import hf_hub_download
+def make_base_url(ws: str, gpu: str, suffix: str = "") -> str:
+    return _modal_domain(ws, gpu, suffix, dev=False)
+
+
+def make_url(ws: str, gpu: str, sid: str, suffix: str = "") -> str:
+    base_url = make_base_url(ws, gpu, suffix)
+    if sid == DEFAULT_SESSION_ID:
+        return base_url
+    return f"{base_url}?s={sid}"
+
+
+def make_api_url(ws: str, gpu: str, sid: str, suffix: str = "", dev: bool = False) -> str:
+    base_url = _modal_domain(ws, gpu, suffix, dev=dev)
+    api_url = f"{base_url}/v1/chat/completions"
+    if dev or sid == DEFAULT_SESSION_ID:
+        return api_url
+    return f"{api_url}?s={sid}"
+
+
+def make_dev_url(ws: str, gpu: str, _sid: str, suffix: str = "") -> str:
+    return _modal_domain(ws, gpu, suffix, dev=True)
+
+
+def get_gguf_file_size(model_id: str, filename: str, hf_token: str = "") -> int | None:
+    from huggingface_hub import get_hf_file_metadata, hf_hub_url
 
     try:
-        config_path = hf_hub_download(model_id, "config.json", token=hf_token or None, force_download=True)
-        with open(config_path) as f:
-            config = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        return {"params_b": None, "error": str(e)}
+        url = hf_hub_url(model_id, filename=filename)
+        metadata = get_hf_file_metadata(url, token=hf_token or None)
+        return metadata.size
+    except Exception:
+        return None
+
+
+def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str = "") -> dict:
+    from huggingface_hub import hf_hub_download
+
+    result: dict[str, Any] = {"params_b": None, "file_size_gb": None}
+
+    if gguf_filename:
+        file_size = get_gguf_file_size(model_id, gguf_filename, hf_token)
+        if file_size:
+            result["file_size_gb"] = round(file_size / (1024**3), 2)
+
+    try:
+        config_path = hf_hub_download(model_id, "config.json", token=hf_token or None)
+        with open(config_path) as file_obj:
+            config = json.load(file_obj)
+    except (OSError, json.JSONDecodeError) as exc:
+        result["error"] = str(exc)
+        return result
 
     hidden = config.get("hidden_size") or config.get("d_model") or 0
-    layers = (
-        config.get("num_hidden_layers")
-        or config.get("num_layers")
-        or config.get("n_layer")
-        or 0
-    )
+    layers = config.get("num_hidden_layers") or config.get("num_layers") or config.get("n_layer") or 0
     vocab = config.get("vocab_size") or 0
     heads = config.get("num_attention_heads") or 0
     kv_heads = config.get("num_key_value_heads") or heads
     head_dim = config.get("head_dim") or (hidden // heads if heads else 0)
-    inter = config.get("intermediate_size") or hidden * 4
+    intermediate = config.get("intermediate_size") or hidden * 4
 
     if not hidden or not layers or not vocab:
-        return {"params_b": None, "error": "Cannot estimate size"}
+        result["error"] = "Cannot estimate size"
+        return result
 
     embed = hidden * vocab
     attn = layers * 4 * hidden * (head_dim * 2 * kv_heads if kv_heads else hidden)
-    mlp = layers * 3 * hidden * inter
+    mlp = layers * 3 * hidden * intermediate
     params = (embed + attn + mlp) / 1e9
 
-    return {
-        "params_b": round(params, 1),
-        "model_type": config.get("model_type", "unknown"),
-    }
+    result["params_b"] = round(params, 1)
+    result["model_type"] = config.get("model_type", "unknown")
+    return result
 
 
-def recommend_gpu(params_b: float) -> str:
-    if params_b is None:
-        return "T4"
-    req = params_b * 2.5
-    sorted_gpus = sorted(GPU_TIERS.items(), key=lambda x: x[1]["rank"])
+def estimate_vram_from_file_size(file_size_gb: float, ctx_size: int = 16384) -> float:
+    kv_cache_gb = (ctx_size / 16384) * 0.5
+    return file_size_gb + kv_cache_gb + GGUF_RUNTIME_OVERHEAD_GB
+
+
+def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384) -> str:
+    if file_size_gb is not None:
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size)
+    elif params_b is not None:
+        required_vram = estimate_gguf_vram(params_b)
+    else:
+        return DEFAULT_GPU
+
+    sorted_gpus = sorted(GPU_TIERS.items(), key=lambda item: item[1]["rank"])
     for name, info in sorted_gpus:
-        if req <= info["vram"] * 0.85:
+        if required_vram <= info["vram"] * 0.85:
             return name
     return "H100"
 
 
-def check_gpu_fit(params_b: float, gpu: str) -> tuple[bool, str, str]:
-    if params_b is None:
+def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384) -> tuple[bool, str, str]:
+    if params_b is None and file_size_gb is None:
         return True, "", ""
+
     gpu_info = GPU_TIERS.get(gpu)
     if not gpu_info:
         return True, "", ""
-    req = params_b * 2.5
-    avail = gpu_info["vram"] * 0.85
-    if req <= avail:
+
+    if file_size_gb is not None:
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size)
+        model_desc = f"{file_size_gb:.1f} GiB file"
+    else:
+        required_vram = estimate_gguf_vram(params_b)
+        model_desc = f"~{params_b}B params"
+
+    available_vram = gpu_info["vram"] * 0.85
+    if required_vram <= available_vram:
         return True, "", ""
-    recommended = recommend_gpu(params_b)
+
+    recommended = recommend_gpu(params_b, file_size_gb, ctx_size)
     rec_info = GPU_TIERS.get(recommended, gpu_info)
-    msg = f"  Model ~{params_b}B params needs ~{math.ceil(req)} GB VRAM.\n  {gpu} has only {gpu_info['vram']} GB."
+    message = f"  Model {model_desc} needs ~{math.ceil(required_vram)} GB VRAM.\n  {gpu} has only {gpu_info['vram']} GB."
     suggestion = f"  Suggested: --gpu {recommended} ({rec_info['vram']} GB, ${rec_info['cost_per_hour']:.2f}/h)"
-    return False, msg, suggestion
+    return False, message, suggestion
+
+
+def estimate_gguf_vram(params_b: float) -> float:
+    return params_b * GGUF_VRAM_GB_PER_BILLION_PARAMS + GGUF_RUNTIME_OVERHEAD_GB
 
 
 def get_idle_seconds() -> float:
     if sys.platform == "darwin":
         try:
-            r = subprocess.run(
+            result = subprocess.run(
                 ["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
-                capture_output=True, text=True, timeout=2,
+                capture_output=True,
+                text=True,
+                timeout=IOREG_TIMEOUT,
             )
-            for line in r.stdout.split("\n"):
-                if "HIDIdleTime" in line:
-                    m = re.search(r"(\d+)", line)
-                    if m:
-                        return int(m.group(1)) / 1_000_000_000
+            for line in result.stdout.split("\n"):
+                if "HIDIdleTime" not in line:
+                    continue
+                match = re.search(r"(\d+)", line)
+                if match:
+                    return int(match.group(1)) / 1_000_000_000
         except Exception:
             pass
     return 0.0
 
 
-def live_dashboard(sid, timeout_secs, proc, url, model_name, gpu_tier, ignore_sleep=False):
-    start = time.time()
-    killed = [False]
-    output_buffer: collections.deque[str] = collections.deque(maxlen=5000)
-    gpu_cache = "?"
-    throughput = "?"
-    download_pct = "?"
-    hourly = GPU_TIERS.get(gpu_tier, {}).get("cost_per_hour", 0)
-    last_render = time.time()
-    last_idle_check = 0.0
-    idle_warned = False
+_ALLOWED_ENV_VARS = frozenset({
+    "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR",
+    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV",
+    "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+    "MODERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_HEADROOM",
+})
 
-    def reader():
-        for line in proc.stdout:
-            output_buffer.append(line)
-        proc.stdout.close()
 
-    def die(reason=""):
-        print()
-        print(f"  {reason}")
-        if not killed[0]:
-            killed[0] = True
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+def build_modal_env(suffix: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k in _ALLOWED_ENV_VARS}
+    if suffix:
+        env["MODERVE_SUFFIX"] = suffix
+    return env
+
+
+def get_default_hf_token() -> str:
+    return (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or ""
+    )
+
+
+def build_modal_dev_env(suffix: str, sid: str) -> dict[str, str]:
+    env = build_modal_env(suffix)
+    env["MODSERVE_SESSION"] = sid
+    return env
+
+
+def build_modal_target_class(gpu_tier: str) -> str:
+    return gpu_url_name(gpu_tier)
+
+
+def build_modal_serve_dev_env(suffix: str, sid: str, gpu_tier: str) -> dict[str, str]:
+    env = build_modal_dev_env(suffix, sid)
+    env["MODSERVE_TARGET_CLASS"] = build_modal_target_class(gpu_tier)
+    return env
+
+
+def build_modal_runtime_env(config: SessionConfig) -> dict[str, str]:
+    return {
+        "MODSERVE_PORT": str(config.port),
+        "MODSERVE_MODEL_ID": config.model_id,
+        "MODSERVE_HF_TOKEN": config.hf_token,
+        "MODSERVE_API_KEY": config.api_key,
+        "MODSERVE_TIMEOUT": str(config.timeout_secs),
+        "MODSERVE_GGUF_FILENAME": config.gguf_filename,
+        "MODSERVE_CTX_SIZE": str(config.ctx_size),
+        "MODSERVE_CTK": config.ctk,
+        "MODSERVE_CTV": config.ctv,
+        "MODSERVE_HEADROOM": "1" if config.headroom else "0",
+    }
+
+
+def session_config_from_record(sid: str, record: dict[str, Any]) -> SessionConfig:
+    return SessionConfig(
+        sid=sid,
+        model_id=record.get("model_id", DEFAULT_MODEL_ID),
+        hf_token=record.get("hf_token", ""),
+        api_key=record.get("api_key", ""),
+        timeout_secs=record.get("timeout", DEFAULT_TIMEOUT_SECS),
+        gpu_tier=record.get("gpu", DEFAULT_GPU),
+        suffix=record.get("suffix", ""),
+        gguf_model=record.get("gguf_model", ""),
+        gguf_filename=record.get("gguf_filename", ""),
+        port=record.get("port", 8080),
+        ctx_size=record.get("ctx_size", DEFAULT_CTX_SIZE),
+        ctk=record.get("ctk", DEFAULT_CACHE_TYPE_K),
+        ctv=record.get("ctv", DEFAULT_CACHE_TYPE_V),
+        headroom=record.get("headroom", True),
+    )
+
+
+def get_session_record(sid: str) -> dict[str, Any]:
+    sessions = get_sessions()
+    return sessions.get(sid, {})
+
+
+def get_deploy_config(suffix: str, sid: str = DEFAULT_SESSION_ID) -> SessionConfig | None:
+    record = get_session_record(sid)
+    if not record:
+        return None
+    config = session_config_from_record(sid, record)
+    if suffix:
+        config = SessionConfig(
+            sid=config.sid,
+            model_id=config.model_id,
+            hf_token=config.hf_token,
+            api_key=config.api_key,
+            timeout_secs=config.timeout_secs,
+            gpu_tier=config.gpu_tier,
+            suffix=suffix,
+            gguf_model=config.gguf_model,
+            gguf_filename=config.gguf_filename,
+            port=config.port,
+            ctx_size=config.ctx_size,
+            ctk=config.ctk,
+            ctv=config.ctv,
+        )
+    return config
+
+
+def build_modal_deploy_env(suffix: str, sid: str = DEFAULT_SESSION_ID) -> dict[str, str]:
+    config = get_deploy_config(suffix, sid)
+    if config is None:
+        return build_modal_env(suffix)
+
+    env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
+    env.update(build_modal_runtime_env(config))
+    return env
+
+
+def resolve_session_id(raw_session: str) -> str:
+    return raw_session or DEFAULT_SESSION_ID
+
+
+def normalize_gpu_tier(raw_gpu: str) -> str:
+    gpu_tier = raw_gpu.upper() if raw_gpu else ""
+    if gpu_tier and gpu_tier not in GPU_TIERS:
+        valid = ", ".join(GPU_TIERS.keys())
+        raise ValueError(f"Unknown GPU: {gpu_tier}. Options: {valid}")
+    return gpu_tier
+
+
+def resolve_model_selection(args: argparse.Namespace) -> ModelSelection:
+    raw = args.gguf_model or ""
+    gguf_model = raw
+    gguf_filename = ""
+    model_name = raw
+
+    if not raw:
+        print("  --gguf-model is required")
+        sys.exit(1)
+
+    if raw.startswith("hf://"):
+        model_name = raw
+    elif ":" in raw:
+        gguf_model, gguf_filename = raw.split(":", 1)
+        model_name = gguf_model
+    elif raw.count("/") == 2 and raw.lower().endswith(".gguf"):
+        parts = raw.split("/", 2)
+        gguf_model = f"{parts[0]}/{parts[1]}"
+        gguf_filename = parts[2]
+        model_name = gguf_model
+    else:
+        model_name = raw
+
+    return ModelSelection(model_name, gguf_model, gguf_filename)
+
+
+def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384) -> str:
+    if not requested_gpu:
+        return recommend_gpu(params_b, file_size_gb, ctx_size)
+
+    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size)
+    if ok or force:
+        return requested_gpu
+
+    print()
+    print(message)
+    print(suggestion)
+    print()
+    print("  To bypass: add --force")
+    sys.exit(1)
+
+
+def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int) -> SessionConfig:
+    return SessionConfig(
+        sid=resolve_session_id(args.session),
+        model_id=selection.model_name,
+        hf_token=args.hf_token or get_default_hf_token(),
+        api_key=args.api_key or "",
+        timeout_secs=timeout_secs,
+        gpu_tier=gpu_tier,
+        suffix=args.suffix or "",
+        gguf_model=selection.gguf_model,
+        gguf_filename=selection.gguf_filename,
+        port=port,
+        ctx_size=args.ctx_size,
+        ctk=args.cache_type_k,
+        ctv=args.cache_type_v,
+        headroom=getattr(args, "headroom", True),
+    )
+
+
+def prompt_for_confirmation(skip_confirmation: bool) -> None:
+    if skip_confirmation:
+        return
+
+    try:
+        response = input("  Confirm? [Y/n]: ").strip().lower()
+    except EOFError:
+        return
+
+    if response and response != "y":
+        print("  Cancelled.")
         sys.exit(0)
 
-    def handle_sigint(sig, frame):
-        die("Shutting down session by user...")
 
-    signal.signal(signal.SIGINT, handle_sigint)
-    t = threading.Thread(target=reader, daemon=True)
+def store_session(config: SessionConfig) -> None:
+    sessions = get_sessions()
+    sessions[config.sid] = config.to_session_payload()
+
+
+def extend_session(sid: str, seconds: int = 1800) -> None:
+    sessions = get_sessions()
+    config = sessions.get(sid, {})
+    if not config:
+        return
+    ext_until = time.time() + seconds
+    config["extended_until"] = ext_until
+    sessions[sid] = config
+
+
+def request_session_stop(sid: str) -> None:
+    sessions = get_sessions()
+    config = sessions.get(sid, {})
+    if not config:
+        return
+    config["cancelled"] = True
+    sessions[sid] = config
+
+
+def delete_session(sid: str) -> None:
+    sessions = get_sessions()
+    try:
+        del sessions[sid]
+    except KeyError:
+        pass
+
+
+def delete_session_unless_cancelled(sid: str) -> None:
+    sessions = get_sessions()
+    config = sessions.get(sid, {})
+    if config.get("cancelled"):
+        return
+    try:
+        del sessions[sid]
+    except KeyError:
+        pass
+
+
+def print_model_estimate(model_name: str, hf_token: str, gguf_filename: str = "") -> dict[str, Any]:
+    estimate_id = model_name
+    if model_name.startswith("hf://"):
+        parts = model_name.removeprefix("hf://").split("/")
+        if len(parts) >= 2:
+            estimate_id = f"{parts[0]}/{parts[1]}"
+    print("  Checking model size...", end="", flush=True)
+    result: dict[str, Any] = {"params_b": None, "file_size_gb": None}
+    t = threading.Thread(
+        target=lambda: result.update(estimate_model_params(estimate_id, hf_token, gguf_filename)),
+        daemon=True,
+    )
     t.start()
-
-    from rich.live import Live
-    from rich.panel import Panel
-    from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
-    from rich.table import Table
-
-    main_progress = Progress(
-        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-        BarColumn(),
-        TimeElapsedColumn(),
-    )
-    main_task = main_progress.add_task("", total=timeout_secs)
-
-    gpu_progress = Progress(
-        TextColumn("[bold]GPU Cache[/]"),
-        BarColumn(),
-        TextColumn("{task.percentage:.1f}%"),
-    )
-    gpu_task = gpu_progress.add_task("", total=100)
-    last_parse = 0.0
-    last_remote_sync = 0.0
-    import modal as _modal
-
-    with Live(refresh_per_second=4, screen=True) as live:
-        while proc.poll() is None:
-            now = time.time()
-            elapsed = now - start
-            # ── Remote sync: pull remaining time from container ──
-            if now - last_remote_sync > 30:
-                last_remote_sync = now
-                try:
-                    _d = _modal.Dict.from_name("llm-sessions", create_if_missing=True)
-                    _c = _d.get(sid, {})
-                    _r = _c.get("remaining_seconds")
-                    if _r is not None:
-                        remaining = _r
-                        elapsed = timeout_secs - remaining
-                except (OSError, _modal.exception.ApiError):
-                    pass
-            remaining = max(0, timeout_secs - elapsed)
-
-            main_progress.update(main_task, completed=elapsed)
-
-            # ── Sleep detection (pause/resume) ────────────
-            if not ignore_sleep and last_render > 0:
-                gap = now - last_render
-                if gap > 5:
-                    paused_since = time.time()
-                    print(f"\n  ⏸ System suspended ({gap:.0f}s). Paused (Ctrl+C to stop)...")
-                    while proc.poll() is None:
-                        check = time.time()
-                        time.sleep(1)
-                        if time.time() - check <= 2:
-                            break
-                    else:
-                        die("Session ended during suspend.")
-                    suspended = time.time() - paused_since
-                    print(f"  ▶ Resumed after {suspended:.0f}s.")
-                    last_render = time.time()
-                    continue
-            last_render = now
-
-            # ── Idle detection (every 30s) ─────────────────
-            if not ignore_sleep and now - last_idle_check > 30:
-                last_idle_check = now
-                idle = get_idle_seconds()
-                if idle < 60:
-                    idle_warned = 0.0
-                elif idle > 600 and idle_warned == 0.0:
-                    idle_warned = time.time()
-                elif idle > 600 and idle_warned > 0 and time.time() - idle_warned > 120:
-                    die(f"System idle for {int(idle)}s. Cancelling session...")
-
-            # ── Parse vLLM logs ────────────────────────────
-            if now - last_parse >= 5:
-                last_parse = now
-                for line in reversed(list(output_buffer)[-200:]):
-                    m = re.search(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%", line)
-                    if m:
-                        gpu_cache = m.group(1)
-                    m2 = re.search(r"Avg\s*(?:request|prompt)\s*throughput:\s*([\d.]+)\s*tok/s", line)
-                    if m2:
-                        throughput = m2.group(1)
-                    m3 = re.search(r"^\s*(\d+)%\|", line)
-                    if m3 and download_pct == "?":
-                        download_pct = m3.group(1)
-                if gpu_cache != "?":
-                    gpu_progress.update(gpu_task, completed=float(gpu_cache))
-
-            current_cost = hourly * (elapsed / 3600)
-
-            table = Table.grid(padding=(0, 2))
-            table.add_column()
-            table.add_column()
-
-            table.add_row("Model", f"[bold]{model_name}[/]")
-            table.add_row("GPU", f"{gpu_tier}  [dim]${hourly:.2f}/h[/]")
-            table.add_row("Status", "[bold green]Running[/]" if remaining > 0 else "[red]Expired[/]")
-            table.add_row("Remaining", f"[bold]{fmt(int(remaining))}[/]" if remaining > 0 else "[red]0:00:00[/]")
-            table.add_row("Elapsed", f"[dim]{fmt(int(elapsed))}[/]")
-            if not ignore_sleep:
-                table.add_row("Sleep", "[dim]pause on sleep[/]")
-            if download_pct != "?":
-                table.add_row("Download", f"{download_pct}%")
-            if throughput != "?":
-                table.add_row("Throughput", f"{throughput} tok/s")
-            table.add_row("Cost", f"${current_cost:.2f}  [dim]running[/]")
-            table.add_row("URL", url)
-
-            grid = Table.grid()
-            grid.add_row(Panel(table, title=f"[bold]{APP_NAME}[/]", border_style="blue"))
-            grid.add_row(Panel(main_progress, border_style="dim"))
-            if gpu_cache != "?":
-                grid.add_row(Panel(gpu_progress, border_style="dim"))
-            grid.add_row(Panel(
-                f"[dim]Ctrl+C to stop | curl {url}/v1/chat/completions -d {{\"model\":\"{model_name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}[/]",
-                border_style="dim",
-            ))
-            live.update(grid)
-            time.sleep(0.25)
-
-        return killed[0]
-
-
-def cmd_auth(args):
-    subprocess.run(["modal", "setup"])
-
-
-def cmd_deploy(args):
-    if not ensure_auth():
-        sys.exit(1)
-    label = f" (suffix: {args.suffix})" if args.suffix else ""
-    print(f"  Deploying app.py{label}...")
-    path = str(MODAL_ROOT)
-    env = os.environ.copy()
-    if args.suffix:
-        env["MODERVE_SUFFIX"] = args.suffix
-    subprocess.run(["modal", "deploy", path], env=env)
-
-
-def cmd_run(args):
-    if not ensure_auth():
-        sys.exit(1)
-
-    engine_name = args.engine
-    model_name = args.model or ""
-    gguf_model = args.gguf_model or ""
-    gguf_filename = ""
-
-    if engine_name == "vllm":
-        if not model_name:
-            print("  --model is required with --engine vllm")
-            sys.exit(1)
-    elif engine_name == "llamacpp":
-        if not gguf_model:
-            print("  --gguf-model is required with --engine llamacpp")
-            sys.exit(1)
-        if ":" in gguf_model:
-            gguf_model, gguf_filename = gguf_model.split(":", 1)
-        model_name = model_name or gguf_model
-
-    gpu_tier = args.gpu.upper() if args.gpu else ""
-    if gpu_tier and gpu_tier not in GPU_TIERS:
-        print(f"  Unknown GPU: {gpu_tier}")
-        print(f"  Options: {', '.join(GPU_TIERS.keys())}")
-        sys.exit(1)
-
-    args.ignore_sleep = args.ignore_sleep or args.keep_alive
-    sid = args.session or "current"
-    timeout_secs = parse_duration(args.timeout)
-    hf_token = args.hf_token or ""
-    api_key = args.api_key or ""
-
-    print(f"  Checking model size...")
-    info = estimate_model_params(model_name, hf_token)
-    if info["params_b"] is not None:
-        print(f"  Params: ~{info['params_b']}B ({info['model_type']})")
-
-    if not gpu_tier:
-        if info["params_b"] is not None:
-            gpu_tier = recommend_gpu(info["params_b"])
-        else:
-            gpu_tier = "T4"
+    t.join(timeout=8)
+    if t.is_alive():
+        print(" (timeout, using default GPU)")
+        return result
+    if result.get("file_size_gb") is not None:
+        print(f" {result['file_size_gb']:.1f} GiB")
+    elif result.get("params_b") is not None:
+        print(f" ~{result['params_b']}B ({result.get('model_type', '?')})")
     else:
-        if info["params_b"] is not None:
-            ok, msg, suggestion = check_gpu_fit(info["params_b"], gpu_tier)
-            if not ok and not args.force:
-                print()
-                print(msg)
-                print(suggestion)
-                print()
-                print("  To bypass: add --force")
-                sys.exit(1)
+        print(" (unknown)")
+    return result
 
+
+def print_run_summary(args: argparse.Namespace, gpu_tier: str, timeout_secs: int) -> dict[str, Any]:
     gpu_info = GPU_TIERS.get(gpu_tier, {})
     total_cost = gpu_info.get("cost_per_hour", 0) * (timeout_secs / 3600)
-
     print(f"  GPU:      {gpu_tier} ({gpu_info.get('vram', '?')} GB)")
     print(f"  Duration: {args.timeout} (${total_cost:.2f} max)")
     print()
+    return gpu_info
 
-    if not args.yes:
-        try:
-            resp = input("  Confirm? [Y/n]: ").strip().lower()
-            if resp and resp != "y":
-                print("  Cancelled.")
-                sys.exit(0)
-        except EOFError:
-            pass
 
-    sessions = get_sessions()
-    sessions[sid] = {
-        "model_id": model_name,
-        "hf_token": hf_token,
-        "api_key": api_key,
-        "timeout": timeout_secs,
-        "gpu": gpu_tier,
-        "suffix": args.suffix or "",
-        "engine": engine_name,
-        "gguf_model": gguf_model,
-        "gguf_filename": gguf_filename,
-    }
+def print_keep_alive_details(config: SessionConfig, url: str, gpu_info: dict[str, Any], timeout_label: str) -> None:
+    print()
+    print("  Engine: llamacpp (TurboQuant)")
+    print("  Session started (keep-alive)")
+    print(f"  URL:  {url}")
+    print(f"  GPU:  {config.gpu_tier} (${gpu_info.get('cost_per_hour', 0):.2f}/h)")
+    max_cost = gpu_info.get("cost_per_hour", 0) * (config.timeout_secs / 3600)
+    print(f"  Cost: ${max_cost:.2f} max ({timeout_label})")
+    print()
+    print(f"  KV Cache: K={config.ctk} / V={config.ctv}")
+    print()
+    api_url = make_api_url(
+        get_workspace(),
+        config.gpu_tier,
+        config.sid,
+        config.suffix,
+    )
+    print(f"  curl {api_url} \\")
+    print("    -H 'Content-Type: application/json' \\")
+    if config.api_key:
+        print(f"    -H 'Authorization: Bearer {config.api_key}' \\")
+    print(f"    -d '{{\"model\":\"{config.model_id}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'")
+    print()
+    print("  Need to deploy first:")
+    print("    modserve deploy")
 
-    ws = get_workspace()
-    gpu_cls = gpu_url_name(gpu_tier, engine_name)
-    url = make_url(ws, gpu_tier, sid, args.suffix, engine_name)
 
-    if args.keep_alive:
-        print()
-        print(f"  Engine: {engine_name}")
-        print("  Session started (keep-alive)")
-        print(f"  URL:  {url}")
-        print(f"  GPU:  {gpu_tier} (${gpu_info.get('cost_per_hour', 0):.2f}/h)")
-        print(f"  Cost: ${total_cost:.2f} max ({args.timeout})")
-        print()
-        print(f"  curl {url}/v1/chat/completions \\")
-        print(f"    -H 'Content-Type: application/json' \\")
-        if api_key:
-            print(f"    -H 'Authorization: Bearer {api_key}' \\")
-        print(f"    -d '{{\"model\":\"{model_name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'")
-        print()
-        print("  Need to deploy first:")
-        print("    modserve deploy")
-        return
-
-    modal_file = str(MODAL_ROOT)
-    cmd = ["modal", "serve", modal_file]
-
-    env = os.environ.copy()
-    if args.suffix:
-        env["MODERVE_SUFFIX"] = args.suffix
-    proc = subprocess.Popen(
+def start_modal_serve_process(config: SessionConfig) -> subprocess.Popen[str]:
+    cmd = ["modal", "serve", str(MODAL_ROOT)]
+    env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
+    env.update(build_modal_runtime_env(config))
+    return subprocess.Popen(
         cmd,
         env=env,
         stdout=subprocess.PIPE,
@@ -475,130 +715,593 @@ def cmd_run(args):
         text=True,
     )
 
-    serve_url = make_url(ws, gpu_tier, sid, args.suffix, engine_name).replace(".modal.run", "-dev.modal.run")
-    dash_url = None
-    for line in proc.stdout:
-        print(line, end="", file=sys.stderr)
-        if not dash_url and (m := re.search(r"https://modal\.com/apps/\S+", line)):
-            dash_url = m.group(0)
 
-    user_cancelled = live_dashboard(
-        sid, timeout_secs, proc, serve_url, model_name, gpu_tier, ignore_sleep=args.ignore_sleep
-    )
+def extract_errors(lines: list[str]) -> list[tuple[str, str]]:
+    for line in reversed(lines):
+        stripped = line.strip()
+        for pattern, label in _ERROR_PATTERNS:
+            if re.search(pattern, stripped):
+                return [(label, stripped)]
+    return []
 
+
+def error_context(lines: list[str], err_line: str, context_lines: int = _ERROR_CONTEXT_LINES) -> list[str]:
+    for idx, line in enumerate(lines):
+        if err_line in line:
+            start = max(0, idx - context_lines)
+            end = min(len(lines), idx + context_lines + 1)
+            return [l.rstrip("\n") for l in lines[start:end]]
+    return []
+
+
+def extract_dashboard_metrics(lines: list[str], previous: DashboardState) -> None:
+    for line in reversed(lines[-LOG_PARSE_WINDOW:]):
+        cache_match = re.search(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%", line)
+        if cache_match:
+            previous.gpu_cache = cache_match.group(1)
+
+        throughput_match = re.search(r"Avg\s*(?:request|prompt)\s*throughput:\s*([\d.]+)\s*tok/s", line)
+        if throughput_match:
+            previous.throughput = throughput_match.group(1)
+
+        download_match = re.search(r"^\s*(\d+)%\|", line)
+        if download_match and previous.download_pct == "?":
+            previous.download_pct = download_match.group(1)
+
+
+def extract_modal_dev_base_url(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        match = re.search(r"https://[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(-dev)?\.[A-Za-z-]+\.modal\.direct/?", line)
+        if match:
+            return match.group(0).rstrip("/")
+    return None
+
+
+def extract_modal_run_id(lines: list[str]) -> str | None:
+    for line in reversed(lines):
+        match = re.search(r"/apps/(?:[^/]+/)+(ap-[A-Za-z0-9]+)", line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def make_api_url_from_base(base_url: str, sid: str) -> str:
+    api_url = f"{base_url}/v1/chat/completions"
+    if sid == DEFAULT_SESSION_ID:
+        return api_url
+    return f"{api_url}?s={sid}"
+
+
+def sync_remote_remaining_seconds(sid: str, state: DashboardState, timeout_secs: int, now: float) -> float:
+    if now - state.last_remote_sync <= REMOTE_SYNC_INTERVAL:
+        return now - state.start
+
+    state.last_remote_sync = now
+    elapsed = now - state.start
     try:
-        if not user_cancelled:
-            del sessions[sid]
-    except KeyError:
+        import modal as modal_module
+
+        sessions = modal_module.Dict.from_name("llm-sessions", create_if_missing=True)
+        cached = sessions.get(sid, {})
+        remaining = cached.get("remaining_seconds")
+        if remaining is not None:
+            elapsed = timeout_secs - remaining
+    except (OSError, AttributeError, ImportError):
+        pass
+    return elapsed
+
+
+def maybe_handle_suspend(proc: subprocess.Popen[str], state: DashboardState, ignore_sleep: bool, live: Any = None) -> bool:
+    if ignore_sleep or state.last_render <= 0:
+        return False
+
+    gap = time.time() - state.last_render
+    if gap <= SUSPEND_GAP_SECONDS:
+        return False
+
+    paused_since = time.time()
+    console = live.console if live else print
+    console.print(f"\n  ⏸ System suspended ({gap:.0f}s). Paused (Ctrl+C to stop)...")
+    while proc.poll() is None:
+        check = time.time()
+        time.sleep(1)
+        if time.time() - check <= 2:
+            break
+    else:
+        raise RuntimeError("Session ended during suspend.")
+
+    suspended = time.time() - paused_since
+    console.print(f"  ▶ Resumed after {suspended:.0f}s.")
+    state.last_render = time.time()
+    return True
+
+
+def maybe_handle_idle(state: DashboardState, ignore_sleep: bool, now: float) -> str | None:
+    if ignore_sleep or now - state.last_idle_check <= REMOTE_SYNC_INTERVAL:
+        return None
+
+    state.last_idle_check = now
+    idle = get_idle_seconds()
+    if idle < IDLE_RESET_SECONDS:
+        state.idle_warned_at = 0.0
+        return None
+    if idle > IDLE_CANCEL_SECONDS and state.idle_warned_at == 0.0:
+        state.idle_warned_at = time.time()
+        return None
+    if idle > IDLE_CANCEL_SECONDS and time.time() - state.idle_warned_at > IDLE_WARN_GRACE_SECONDS:
+        return f"System idle for {int(idle)}s. Cancelling session..."
+    return None
+
+
+def build_dashboard_table(url: str, model_name: str, gpu_tier: str, remaining: float, elapsed: float, state: DashboardState, ignore_sleep: bool):
+    from rich.panel import Panel
+    from rich.table import Table
+
+    table = Table.grid(padding=(0, 2), expand=True)
+    table.add_column()
+    table.add_column(ratio=1)
+    table.add_row("Model", f"[bold]{model_name}[/]")
+    table.add_row("GPU", f"{gpu_tier}  [dim]${state.hourly_cost:.2f}/h[/]")
+    table.add_row("Status", "[bold green]Running[/]" if remaining > 0 else "[red]Expired[/]")
+    table.add_row("Remaining", f"[bold]{fmt(int(remaining))}[/]" if remaining > 0 else "[red]0:00:00[/]")
+    table.add_row("Elapsed", f"[dim]{fmt(int(elapsed))}[/]")
+    if not ignore_sleep:
+        table.add_row("Sleep", "[dim]pause on sleep[/]")
+    if state.download_pct != "?":
+        table.add_row("Download", f"{state.download_pct}%")
+    if state.throughput != "?":
+        table.add_row("Throughput", f"{state.throughput} tok/s")
+    if state.modal_run_id != "?":
+        table.add_row("Run ID", state.modal_run_id)
+    cost = state.hourly_cost * (elapsed / 3600)
+    if cost >= 0.01:
+        table.add_row("Cost", f"${cost:.2f}  [dim]running[/]")
+    if url:
+        table.add_row("URL", url)
+    return Panel(table, title=f"[bold]{APP_NAME}[/]", border_style="blue", expand=True)
+
+
+def _send_warmup_request(api_url: str, model_name: str, api_key: str = "") -> None:
+    from urllib.error import URLError
+    from urllib.request import Request, urlopen
+
+    payload = json.dumps({
+        "model": model_name,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 5,
+    }).encode()
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        urlopen(Request(api_url, data=payload, headers=headers), timeout=30)
+    except (URLError, OSError):
         pass
 
 
-def cmd_ps(args):
+def build_curl_command(api_url: str, model_name: str, api_key: str = "") -> str:
+    payload = json.dumps(
+        {
+            "model": model_name,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        separators=(",", ":"),
+    )
+    parts = [
+        "curl",
+        "-X", "POST",
+        shlex.quote(api_url),
+        "-H",
+        shlex.quote("Content-Type: application/json"),
+    ]
+    if api_key:
+        parts += ["-H", shlex.quote(f"Authorization: Bearer {api_key}")]
+    parts += ["-d", shlex.quote(payload)]
+    return " ".join(parts)
+
+
+def live_dashboard(
+    sid: str,
+    timeout_secs: int,
+    proc: subprocess.Popen[str],
+    url: str,
+    api_url: str,
+    model_name: str,
+    gpu_tier: str,
+    api_key: str = "",
+    ignore_sleep: bool = False,
+) -> bool:
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+    from rich.table import Table
+    from rich.text import Text
+
+    if proc.stdout is None:
+        return False
+
+    killed = [False]
+    warmup_sent = [False]
+    output_buffer: collections.deque[str] = collections.deque(maxlen=OUTPUT_BUFFER_LINES)
+    current_url = [url]
+    current_api_url = [api_url]
+    state = DashboardState(
+        start=time.time(),
+        hourly_cost=GPU_TIERS.get(gpu_tier, {}).get("cost_per_hour", 0),
+        last_render=time.time(),
+    )
+
+    def reader() -> None:
+        for line in proc.stdout:
+            output_buffer.append(line)
+        proc.stdout.close()
+
+    def stop_process(reason: str = "", exit_code: int = 0) -> None:
+        if not killed[0]:
+            killed[0] = True
+            request_session_stop(sid)
+            proc.kill()
+        sys.exit(exit_code)
+
+    def handle_sigint(sig: int, frame: Any) -> None:
+        del sig, frame
+        stop_process("Shutting down session by user...")
+
+    signal.signal(signal.SIGINT, handle_sigint)
+    threading.Thread(target=reader, daemon=True).start()
+
+
+
+    main_progress = Progress(
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        BarColumn(),
+        TimeElapsedColumn(),
+    )
+    main_task = main_progress.add_task("", total=timeout_secs)
+    gpu_progress = Progress(
+        TextColumn("[bold]GPU Cache[/]"),
+        BarColumn(),
+        TextColumn("{task.percentage:.1f}%"),
+    )
+    gpu_task = gpu_progress.add_task("", total=100)
+
+    with Live(refresh_per_second=4, screen=True) as live:
+        while proc.poll() is None:
+            now = time.time()
+            elapsed = sync_remote_remaining_seconds(sid, state, timeout_secs, now)
+            remaining = max(0, timeout_secs - elapsed)
+            main_progress.update(main_task, completed=elapsed)
+
+            try:
+                if maybe_handle_suspend(proc, state, ignore_sleep, live):
+                    continue
+            except RuntimeError as exc:
+                stop_process(str(exc))
+
+            state.last_render = now
+
+            idle_message = maybe_handle_idle(state, ignore_sleep, now)
+            if idle_message:
+                stop_process(idle_message)
+
+            if now - state.last_parse >= LOG_PARSE_INTERVAL:
+                state.last_parse = now
+                buffered_lines = list(output_buffer)
+                errors = extract_errors(buffered_lines)
+                if errors:
+                    label, err_line = errors[0]
+                    ctx = error_context(buffered_lines, err_line)
+                    live.stop()
+                    print(f"\n  ✕ Error detected: {label}")
+                    print(f"  {'─' * 50}")
+                    for ctx_line in ctx:
+                        print(f"  {ctx_line}")
+                    print(f"  {'─' * 50}")
+                    stop_process(f"Session stopped: {label}", exit_code=1)
+
+                extract_dashboard_metrics(buffered_lines, state)
+                real_base_url = extract_modal_dev_base_url(buffered_lines)
+                if real_base_url:
+                    current_url[0] = real_base_url
+                    current_api_url[0] = make_api_url_from_base(real_base_url, sid)
+                    if not warmup_sent[0]:
+                        warmup_sent[0] = True
+                        threading.Thread(
+                            target=_send_warmup_request,
+                            args=(current_api_url[0], model_name, api_key),
+                            daemon=True,
+                        ).start()
+                modal_run_id = extract_modal_run_id(buffered_lines)
+                if modal_run_id:
+                    state.modal_run_id = modal_run_id
+                if state.gpu_cache != "?":
+                    gpu_progress.update(gpu_task, completed=float(state.gpu_cache))
+
+            grid = Table.grid(expand=True)
+            grid.add_column(ratio=1)
+            grid.add_row(build_dashboard_table(current_url[0], model_name, gpu_tier, remaining, elapsed, state, ignore_sleep))
+            grid.add_row(Panel(main_progress, border_style="dim"))
+            if state.gpu_cache != "?":
+                grid.add_row(Panel(gpu_progress, border_style="dim"))
+            hint = (
+                build_curl_command(current_api_url[0], model_name, api_key)
+                if current_api_url[0]
+                else "waiting for server..."
+            )
+            grid.add_row(
+                Panel(
+                    Text(f"Ctrl+C to stop | {hint}", style="dim"),
+                    border_style="dim",
+                    expand=True,
+                )
+            )
+            live.update(grid)
+            time.sleep(RENDER_INTERVAL)
+
+    returncode = proc.poll()
+    if returncode not in (None, 0) and not killed[0]:
+        raise ProcessFailure(returncode, list(output_buffer)[-EXIT_LOG_TAIL_LINES:])
+
+    return killed[0]
+
+
+def cmd_auth(args: argparse.Namespace) -> None:
+    del args
+    print()
+    print(AUTH_LOGO)
+    print()
+    subprocess.run(["modal", "setup"])
+
+
+def cmd_deploy(args: argparse.Namespace) -> None:
+    if not ensure_auth():
+        sys.exit(1)
+
+    selection = resolve_model_selection(args)
+    try:
+        requested_gpu = normalize_gpu_tier(args.gpu)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    try:
+        timeout_secs = parse_duration(args.timeout)
+    except ValueError:
+        print(f"  Invalid duration: {args.timeout}")
+        sys.exit(1)
+    model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
+    gpu_tier = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    port = args.port
+    config = build_session_config(args, selection, timeout_secs, gpu_tier, port)
+    print_run_summary(args, gpu_tier, timeout_secs)
+    prompt_for_confirmation(args.yes)
+    store_session(config)
+
+    env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
+    env.update(build_modal_runtime_env(config))
+
+    print(f"  Deploying {config.model_id} ({config.gpu_tier}, llamacpp)...")
+    try:
+        result = subprocess.run(
+            ["modal", "deploy", str(MODAL_ROOT)],
+            env=env, capture_output=True, text=True,
+        )
+    except BaseException:
+        delete_session(config.sid)
+        raise
+    if result.returncode != 0:
+        delete_session(config.sid)
+        print(f"  Deploy failed (code {result.returncode}):")
+        for line in result.stderr.strip().split("\n"):
+            print(f"    {line}")
+        sys.exit(1)
+
+    ws = get_workspace()
+    url = make_url(ws, config.gpu_tier, config.sid, config.suffix)
+    print(f"  URL:  {url}")
+    print(f"  API:  {make_api_url(ws, config.gpu_tier, config.sid, config.suffix)}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    if not ensure_auth():
+        sys.exit(1)
+
+    selection = resolve_model_selection(args)
+    try:
+        requested_gpu = normalize_gpu_tier(args.gpu)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    args.ignore_sleep = args.ignore_sleep or args.keep_alive
+    try:
+        timeout_secs = parse_duration(args.timeout)
+    except ValueError:
+        print(f"  Invalid duration: {args.timeout}")
+        sys.exit(1)
+    port = args.port
+    model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
+    gpu_tier = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    config = build_session_config(args, selection, timeout_secs, gpu_tier, port)
+    gpu_info = print_run_summary(args, gpu_tier, timeout_secs)
+    prompt_for_confirmation(args.yes)
+    store_session(config)
+
+    workspace = get_workspace()
+    public_url = make_url(workspace, config.gpu_tier, config.sid, config.suffix)
+
+    if args.keep_alive:
+        print_keep_alive_details(config, public_url, gpu_info, args.timeout)
+        return
+
+    try:
+        proc = start_modal_serve_process(config)
+        live_dashboard(
+            config.sid,
+            config.timeout_secs,
+            proc,
+            make_dev_url(workspace, config.gpu_tier, config.sid, config.suffix),
+            make_api_url(workspace, config.gpu_tier, config.sid, config.suffix, dev=True),
+            config.model_id,
+            config.gpu_tier,
+            api_key=config.api_key,
+            ignore_sleep=args.ignore_sleep,
+        )
+    except ProcessFailure as exc:
+        print()
+        print(exc.format_message(), file=sys.stderr)
+        sys.exit(1)
+    finally:
+        delete_session_unless_cancelled(config.sid)
+
+
+def session_url_from_record(sid: str, record: dict[str, Any]) -> str:
+    return make_url(
+        get_workspace(),
+        record.get("gpu", DEFAULT_GPU),
+        sid,
+        record.get("suffix", ""),
+    )
+
+
+def cmd_ps(args: argparse.Namespace) -> None:
+    del args
     if not ensure_auth():
         sys.exit(1)
 
     sessions = get_sessions()
     keys = list(sessions.keys())
-
     if not keys:
         print("  No active sessions.")
         return
 
-    for k in keys:
-        c = sessions.get(k, {})
-        model = c.get("model_id", "?")
-        gpu = c.get("gpu", "?")
-        timeout = c.get("timeout", "?")
-        suffix = c.get("suffix", "")
-        engine = c.get("engine", "vllm")
-        ws = get_workspace()
-        url = make_url(ws, gpu, k, suffix, engine)
+    for sid in keys:
+        record = sessions.get(sid, {})
+        model = record.get("model_id", "?")
+        gpu = record.get("gpu", "?")
+        timeout = record.get("timeout", "?")
+        suffix = record.get("suffix", "")
         tag = f"[{suffix}]" if suffix else ""
-        print(f"  {str(k):20s}  {str(model):40s}  {str(gpu):6s}  {str(engine):8s}  {str(timeout)+'s':8s}  {url}  {tag}")
+        url = session_url_from_record(str(sid), record)
+        print(f"  {str(sid):20s}  {str(model):40s}  {str(gpu):6s}  llamacpp  {str(timeout)+'s':8s}  {url}  {tag}")
 
 
-def cmd_cancel(args):
+def cmd_cancel(args: argparse.Namespace) -> None:
     if not ensure_auth():
         sys.exit(1)
 
-    sid = args.session or "current"
+    sid = resolve_session_id(args.session)
     sessions = get_sessions()
-    try:
-        del sessions[sid]
-        print(f"  Session '{sid}' cancelled.")
-    except KeyError:
+    config = sessions.get(sid)
+    if not config:
         print(f"  Session '{sid}' not found.")
+        return
+    config["cancelled"] = True
+    sessions[sid] = config
+    print(f"  Session '{sid}' cancelled.")
 
 
-def cmd_open(args):
+def cmd_open(args: argparse.Namespace) -> None:
     if not ensure_auth():
         sys.exit(1)
 
     import webbrowser
-    sid = args.session or "current"
+
+    sid = resolve_session_id(args.session)
     sessions = get_sessions()
-    c = sessions.get(sid, {})
-    gpu = c.get("gpu", "T4")
-    suffix = c.get("suffix", "")
-    engine = c.get("engine", "vllm")
-    ws = get_workspace()
-    url = make_url(ws, gpu, sid, suffix, engine)
+    record = sessions.get(sid)
+    if not record:
+        print(f"  Session '{sid}' not found.")
+        return
+    url = session_url_from_record(sid, record)
     webbrowser.open(url)
     print(f"  Opened: {url}")
 
 
-def main():
+def cmd_extend(args: argparse.Namespace) -> None:
+    if not ensure_auth():
+        sys.exit(1)
+
+    try:
+        seconds = parse_duration(args.time)
+    except ValueError:
+        print(f"  Invalid duration: {args.time}")
+        sys.exit(1)
+
+    sid = resolve_session_id(args.session)
+    extend_session(sid, seconds)
+    print(f"  Session '{sid}' extended by {args.time}.")
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Deploy any Hugging Face model as a private OpenAI-compatible API on Modal.",
+        description="Deploy any Hugging Face GGUF model as a private OpenAI-compatible API on Modal.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s run --model mistralai/Mistral-7B-Instruct-v0.3 --timeout 2h
-  %(prog)s run --model meta-llama/Llama-3.2-3B-Instruct --timeout 30m --gpu L4
-  %(prog)s run --engine llamacpp --gguf-model Qwen/Qwen2.5-7B-Instruct-GGUF --timeout 2h
-  %(prog)s run --engine llamacpp --gguf-model w-ahmad/Qwopus3.5-9B-Coder-MTP-GGUF-MoQ:MoQ-Quants/MoQ-4.4.gguf --timeout 2h
-  %(prog)s run --model mistralai/Mistral-7B-Instruct-v0.3 --timeout 2h --keep-alive
+  %(prog)s run --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
+  %(prog)s run --gguf-model Qwen/Qwen2.5-7B-Instruct-GGUF:qwen2.5-7b-instruct-q4_k_m.gguf --timeout 2h
+  %(prog)s run --gguf-model unsloth/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-Q2_K_XL.gguf --timeout 2h
+  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --cache-type-k turbo4 --cache-type-v turbo4
+  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --keep-alive
+  %(prog)s deploy --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
 
 First time? Run:  %(prog)s auth
 """,
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
-
     sub.add_parser("auth", help="Authenticate with Modal (opens browser)").set_defaults(func=cmd_auth)
 
-    deploy_parser = sub.add_parser("deploy", help="Deploy the Modal app (required for --keep-alive)")
+    deploy_parser = sub.add_parser("deploy", help="Deploy the Modal app as a persistent web endpoint")
+    deploy_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
+    deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help="Duration: 30m, 1h, 2h, 1d (default: 1h)")
+    deploy_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
+    deploy_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
+    deploy_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
+    deploy_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
     deploy_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
+    deploy_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
+    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    deploy_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
+    deploy_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
+    deploy_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+    deploy_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
+    deploy_parser.add_argument("--no-headroom", dest="headroom", action="store_false", help="Disable Headroom context compression (default: enabled)")
     deploy_parser.set_defaults(func=cmd_deploy)
 
     run_parser = sub.add_parser("run", help="Start an inference session")
-    run_parser.add_argument("--model", default="", help="Hugging Face model ID (required with --engine vllm)")
-    run_parser.add_argument("--timeout", default="1h", help="Duration: 30m, 1h, 2h, 1d (default: 1h)")
+    run_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
+    run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help="Duration: 30m, 1h, 2h, 1d (default: 1h)")
     run_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
     run_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
     run_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
     run_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
     run_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
-    run_parser.add_argument("--engine", choices=["vllm", "llamacpp"], default="vllm",
-                            help="Inference engine (default: vllm)")
-    run_parser.add_argument("--gguf-model", default="",
-                            help="GGUF model repo (or repo:filename) — required with --engine llamacpp")
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
+    run_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
+    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    run_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
+    run_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
     run_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     run_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
     run_parser.add_argument("--ignore-sleep", action="store_true", help="Ignore system sleep/idle — keep session alive")
+    run_parser.add_argument("--no-headroom", dest="headroom", action="store_false", help="Disable Headroom context compression (default: enabled)")
     run_parser.set_defaults(func=cmd_run)
 
     sub.add_parser("ps", help="List active sessions").set_defaults(func=cmd_ps)
 
     cancel_parser = sub.add_parser("cancel", help="Cancel a running session")
-    cancel_parser.add_argument("--session", default="current", help="Session name (default: current)")
+    cancel_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     cancel_parser.set_defaults(func=cmd_cancel)
 
     open_parser = sub.add_parser("open", help="Open session URL in browser")
-    open_parser.add_argument("--session", default="current", help="Session name (default: current)")
+    open_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     open_parser.set_defaults(func=cmd_open)
+
+    extend_parser = sub.add_parser("extend", help="Extend a running session by N minutes")
+    extend_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
+    extend_parser.add_argument("--time", "-t", default="30m", help="Duration to extend: 30m, 1h, 2h (default: 30m)")
+    extend_parser.set_defaults(func=cmd_extend)
 
     args = parser.parse_args()
     args.func(args)

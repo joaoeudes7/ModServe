@@ -7,6 +7,7 @@ dependencies = [
     "modal>=0.70",
     "rich>=13.0",
     "huggingface-hub>=0.20",
+    "headroom-ai>=0.1.0",
 ]
 authors = [
     {name = "modserve"},
@@ -29,3 +30,7 @@ include = ["src*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+addopts = "-m 'not e2e'"
+markers = [
+    "e2e: marks end-to-end tests that deploy to Modal (skipped by default)",
+]

@@ -1,86 +1,122 @@
-from src.engines import ENGINES, LlamaCppEngine, VllmEngine
-
-
-class TestVllmEngine:
-    def test_name(self):
-        assert VllmEngine.name == "vllm"
-
-    def test_shutdown_pattern(self):
-        assert VllmEngine.shutdown_pattern == "vllm.entrypoints"
-
-    def test_serve_cmd_default(self):
-        engine = VllmEngine()
-        cmd = engine.serve_cmd("test/model")
-        assert cmd[:3] == ["vllm", "serve", "test/model"]
-        assert "--api-key" not in cmd
-
-    def test_serve_cmd_with_api_key(self):
-        engine = VllmEngine()
-        cmd = engine.serve_cmd("test/model", api_key="sk-123")
-        assert "--api-key" in cmd
-        assert "sk-123" in cmd
-        assert cmd[cmd.index("--api-key") + 1] == "sk-123"
+from src.engines import ENGINES, LlamaCppEngine
 
 
 class TestLlamaCppEngine:
     def test_name(self):
         assert LlamaCppEngine.name == "llamacpp"
 
-    def test_shutdown_pattern(self):
-        assert LlamaCppEngine.shutdown_pattern == "llama-server"
+    def test_image_uses_turboquant_registry(self, monkeypatch):
+        called = {}
 
-    def test_serve_cmd_hf_model(self):
+        class FakeImage:
+            def add_local_dir(self, *args, **kwargs):
+                return self
+
+            def entrypoint(self, *args, **kwargs):
+                return self
+
+            def env(self, *args, **kwargs):
+                called["env_kwargs"] = args[0] if args else kwargs
+                return self
+
+            def run_commands(self, *args, **kwargs):
+                return self
+
+            def pip_install(self, *packages):
+                called["packages"] = packages
+                return self
+
+        def fake_from_registry(image, **kwargs):
+            called["image"] = image
+            called["kwargs"] = kwargs
+            return FakeImage()
+
+        monkeypatch.setattr("src.engines.modal.Image.from_registry", fake_from_registry)
+
+        engine = LlamaCppEngine()
+        engine.image()
+
+        assert called["image"] == "vito974/llama-cpp-turboquant:server-cuda12"
+        assert called["kwargs"] == {"add_python": "3.12"}
+        assert "huggingface-hub" in called["packages"]
+        assert "hf-xet" in called["packages"]
+        assert called["env_kwargs"]["HF_XET_ENABLE"] == "1"
+        assert called["env_kwargs"]["HF_XET_HIGH_PERFORMANCE"] == "1"
+
+    def test_serve_cmd_local_model(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/path/to/model.gguf")
+        assert "--model" in cmd
+        assert "/path/to/model.gguf" in cmd
+        assert "-hf" not in cmd
+
+    def test_serve_cmd_home_relative_model(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("~/models/model.gguf")
+        assert "--model" in cmd
+        assert "-hf" not in cmd
+
+    def test_serve_cmd_repo_id_uses_hf(self):
         engine = LlamaCppEngine()
         cmd = engine.serve_cmd("org/model")
         assert "-hf" in cmd
-        assert "-m" not in cmd
         assert "org/model" in cmd
 
-    def test_serve_cmd_local_model_abs(self):
+    def test_serve_cmd_hf_uri(self):
         engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/path/to/model.gguf")
-        assert "-m" in cmd
-        assert "/path/to/model.gguf" in cmd
-
-    def test_serve_cmd_local_model_relative(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("./model.gguf")
-        assert "-m" in cmd
-
-    def test_serve_cmd_local_model_home(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("~/model.gguf")
-        assert "-m" in cmd
+        cmd = engine.serve_cmd("hf://org/repo/file.gguf")
+        assert "--model" in cmd
+        assert "hf://org/repo/file.gguf" in cmd
+        assert "-hf" not in cmd
 
     def test_serve_cmd_with_api_key(self):
         engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("test/model", api_key="sk-456")
+        cmd = engine.serve_cmd("/model.gguf", api_key="sk-456")
         assert "--api-key" in cmd
         assert "sk-456" in cmd
         assert cmd[cmd.index("--api-key") + 1] == "sk-456"
 
-    def test_serve_cmd_hf_model_with_filename(self):
+    def test_serve_cmd_turboquant_defaults(self):
         engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("org/model", filename="subdir/file.gguf")
-        assert "-hf" in cmd
-        assert "--hf-filename" in cmd
-        assert cmd[cmd.index("--hf-filename") + 1] == "subdir/file.gguf"
+        cmd = engine.serve_cmd("/model.gguf")
+        k_idx = cmd.index("--cache-type-k")
+        v_idx = cmd.index("--cache-type-v")
+        assert cmd[k_idx + 1] == "turbo4"
+        assert cmd[v_idx + 1] == "turbo4"
 
-    def test_serve_cmd_hf_model_no_filename(self):
+    def test_serve_cmd_custom_ctk_ctv(self):
         engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("org/model")
-        assert "--hf-filename" not in cmd
+        cmd = engine.serve_cmd("/model.gguf", ctk="turbo3", ctv="turbo2")
+        k_idx = cmd.index("--cache-type-k")
+        v_idx = cmd.index("--cache-type-v")
+        assert cmd[k_idx + 1] == "turbo3"
+        assert cmd[v_idx + 1] == "turbo2"
 
-    def test_serve_cmd_local_model_ignores_filename(self):
+    def test_serve_cmd_has_turboquant_flags(self):
         engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/local/model.gguf", filename="subdir/file.gguf")
-        assert "-m" in cmd
-        assert "--hf-filename" not in cmd
+        cmd = engine.serve_cmd("/model.gguf")
+        assert "--cache-type-k" in cmd
+        assert "--cache-type-v" in cmd
+        assert "--flash-attn" in cmd
+        assert "--no-mmap" in cmd
+        assert "--mlock" in cmd
+        assert "--cache-ram" in cmd
+
+    def test_serve_cmd_ctx_size(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/model.gguf", ctx_size=32768)
+        ctx_idx = cmd.index("--ctx-size")
+        assert cmd[ctx_idx + 1] == "32768"
+
+    def test_serve_cmd_ngl_flag(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/model.gguf")
+        ngl_idx = cmd.index("--n-gpu-layers")
+        assert cmd[ngl_idx + 1] == "999"
 
 
 class TestEnginesDict:
     def test_engines_dict(self):
-        assert "vllm" in ENGINES
         assert "llamacpp" in ENGINES
-        assert isinstance(ENGINES["vllm"], VllmEngine)
         assert isinstance(ENGINES["llamacpp"], LlamaCppEngine)
+        assert len(ENGINES) == 1
