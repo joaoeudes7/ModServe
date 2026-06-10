@@ -12,11 +12,14 @@ Supports two engines:
 pip install modal rich huggingface-hub
 ```
 
-Or install from source:
+Or install from source (inside the project venv):
 
 ```bash
+source .venv/bin/activate
 pip install -e .
 ```
+
+After installing, the `modserve` command is available inside the venv (`source .venv/bin/activate` first) or via `.venv/bin/modserve`.
 
 ## Setup
 
