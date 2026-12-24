@@ -193,7 +193,7 @@ class TestCheckGpuFit:
 class TestGpuTiers:
     def test_gpu_tiers_structure(self):
         assert len(GPU_TIERS) == 7
-        for name, info in GPU_TIERS.items():
+        for _name, info in GPU_TIERS.items():
             assert "vram" in info
             assert "cost_per_hour" in info
             assert "rank" in info

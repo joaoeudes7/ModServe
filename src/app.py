@@ -233,14 +233,7 @@ class KVSlotStore:
         session also keeps its slot from being pruned, even if no request has
         re-saved it recently.
         """
-        now = time.time() if now is None else now
-        try:
-            cfg = sessions.get(self.session_id, {})
-            if cfg.get("cancelled"):
-                return False
-            return cfg.get("extended_until", 0) > now
-        except Exception:
-            return False
+        return _is_session_active(self.session_id, now)
 
     def is_fresh(self, now: float | None = None) -> bool:
         if not os.path.exists(self.slot_path):
@@ -301,14 +294,8 @@ def _sanitize_slot_component(value: str) -> str:
     return safe.strip("._") or "default"
 
 
-def _slot_session_active(filename: str, now: float | None = None) -> bool:
-    """Whether the session owning a slot file (``{session}.bin``) is active.
-
-    A session is active while its ``extended_until`` (set by ``modserve
-    extend``) is still in the future. This keeps the slot alive as long as the
-    session deadline, even if no request re-saved it recently.
-    """
-    session_id = filename[:-4] if filename.endswith(".bin") else filename
+def _is_session_active(session_id: str, now: float | None = None) -> bool:
+    """Whether a session has an uncancelled ``extended_until`` deadline in the future."""
     now = time.time() if now is None else now
     try:
         cfg = sessions.get(session_id, {})
@@ -317,6 +304,17 @@ def _slot_session_active(filename: str, now: float | None = None) -> bool:
         return cfg.get("extended_until", 0) > now
     except Exception:
         return False
+
+
+def _slot_session_active(filename: str, now: float | None = None) -> bool:
+    """Whether the session owning a slot file (``{session}.bin``) is active.
+
+    A session is active while its ``extended_until`` (set by ``modserve
+    extend``) is still in the future. This keeps the slot alive as long as the
+    session deadline, even if no request re-saved it recently.
+    """
+    session_id = filename[:-4] if filename.endswith(".bin") else filename
+    return _is_session_active(session_id, now)
 
 
 def _slot_api_post(slot_path: str, action: str) -> None:

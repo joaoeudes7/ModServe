@@ -1,7 +1,5 @@
 import sys
 
-import pytest
-
 import src.cli as cli
 from src.cli import SessionConfig, check_modal, ensure_auth, estimate_model_params, request_session_stop
 
