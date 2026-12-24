@@ -1,8 +1,30 @@
 # modserve
 
-Deploy any Hugging Face GGUF model as a private OpenAI-compatible API on [Modal](https://modal.com/).
+Run or deploy any Hugging Face GGUF model as a private OpenAI-compatible API across compute providers (**Modal** and **Google Colab**).
 
 Uses **llama.cpp** with **TurboQuant** KV cache quantization (`vito974/llama-cpp-turboquant:server-cuda12`), **ContextSift** prompt compression, speculative decoding, and persistent KV slot caching on Modal Volumes.
+
+## Providers
+
+Select a provider explicitly with `--provider modal|colab`, via `MODSERVE_PROVIDER`, or save a default with `modserve use <provider>`:
+
+```bash
+modserve providers          # Compare Modal vs Google Colab
+modserve use modal          # Save default provider in ~/.config/modserve/config.json
+modserve usage --provider colab
+```
+
+| Aspect | Modal (`modal`) | Google Colab (`colab`) |
+|---|---|---|
+| Focus | Serverless APIs, jobs & deploy (scale-to-zero, Volumes) | Interactive notebooks & rapid experimentation (via `google-colab-cli`) |
+| Free tier / credits | Starter ($0/mo) with $30/mo free credits | Free ($0/mo), dynamic quota (usually T4) |
+| Paid plans | Pay-per-second (GPU + CPU + RAM only while running) | PAYG ($9.99/100 CUs, $49.99/500 CUs); Pro ($9.99/mo, 100 CUs); Pro+ ($49.99/mo, 600 CUs) |
+| Idle behavior | Auto scale-to-zero (no charge when idle) | Disconnects on inactivity (up to 12h Free; background up to 24h Pro+) |
+| GPUs | T4 ($0.59/h), L4 ($0.80/h), A10G ($0.99/h), A100 ($2.19–$2.69/h), H100 (~$3.95–$4.29/h), H200, B200 | T4 (~1.2–2 CUs/h), V100/A100 (~4–13+ CUs/h), L4/H100 prioritized on paid tiers |
+| Credit expiry | Free credits renew monthly | Purchased/monthly Compute Units expire in 90 days |
+| `deploy` / `extend` / Volumes | Yes | No (interactive/ephemeral sessions) |
+
+> **Practical summary:** Use `modal` for persistent OpenAI-compatible APIs (serverless deploy, scale-to-zero, Volumes, $30/mo free credits). Use `colab` for quick interactive experiments via Google's official `google-colab-cli` (`colab`).
 
 ## Install
 
@@ -31,15 +53,23 @@ After installing, `modserve` is available inside the venv (`source .venv/bin/act
 
 ```bash
 source .venv/bin/activate
-modserve auth
-modserve run --gguf-model Qwen/Qwen3.5-4B-GGUF
+modserve use modal
+modserve auth --provider modal
+modserve run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF
+```
+
+Or run an ephemeral session on Google Colab (requires [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)):
+
+```bash
+modserve auth --provider colab
+modserve run --provider colab --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
 ```
 
 Or without activating the venv:
 
 ```bash
-.venv/bin/modserve auth
-.venv/bin/modserve run --gguf-model Qwen/Qwen3.5-4B-GGUF
+.venv/bin/modserve auth --provider modal
+.venv/bin/modserve run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF
 ```
 
 Default timeout is `4h`. The dashboard prints the live OpenAI-compatible endpoint and an example `curl` request once ready.
@@ -143,13 +173,16 @@ KV cache slots are automatically persisted on the `kv-cache` Modal Volume (mount
 
 | Command | Description |
 |---|---|
-| `auth` | Authenticate with Modal |
+| `providers` | Compare supported providers and show current default |
+| `use <provider>` | Save default provider (`modal` or `colab`) |
+| `usage` | Show provider quota/compute-unit usage |
+| `auth` | Authenticate with the selected provider |
 | `run` | Start an inference session |
-| `deploy` | Deploy as persistent web endpoint |
+| `deploy` | Deploy as persistent web endpoint (`modal` only) |
 | `ps` | List active sessions |
 | `cancel` | Cancel a session |
 | `open` | Open session URL in browser |
-| `extend` | Extend a running session (`--time` / `-t`, default `30m`) |
+| `extend` | Extend a running session (`--time` / `-t`, default `30m`, `modal` only) |
 
 ## Tests
 

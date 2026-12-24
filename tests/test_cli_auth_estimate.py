@@ -86,7 +86,7 @@ class TestSmallCliFlows:
         sessions = {"blue": {"model_id": "org/model"}}
         monkeypatch.setattr(cli, "get_sessions", lambda: sessions)
 
-        cli.cmd_cancel(type("Args", (), {"session": "blue"})())
+        cli.cmd_cancel(type("Args", (), {"session": "blue", "provider": "modal"})())
 
         assert sessions["blue"]["cancelled"] is True
         assert "cancelled" in capsys.readouterr().out
@@ -95,7 +95,7 @@ class TestSmallCliFlows:
         monkeypatch.setattr(cli, "ensure_auth", lambda: True)
         monkeypatch.setattr(cli, "get_sessions", lambda: {})
 
-        cli.cmd_cancel(type("Args", (), {"session": "missing"})())
+        cli.cmd_cancel(type("Args", (), {"session": "missing", "provider": "modal"})())
 
         assert "not found" in capsys.readouterr().out
 
@@ -108,7 +108,7 @@ class TestSmallCliFlows:
         fake_webbrowser = type("FakeWebbrowser", (), {"open": lambda self, url: opened.setdefault("url", url)})()
         monkeypatch.setitem(sys.modules, "webbrowser", fake_webbrowser)
 
-        cli.cmd_open(type("Args", (), {"session": "blue"})())
+        cli.cmd_open(type("Args", (), {"session": "blue", "provider": "modal"})())
 
         assert opened["url"] == "https://team-space--llm-prod-l4.us-east.modal.direct?s=blue"
         assert "Opened:" in capsys.readouterr().out
@@ -121,7 +121,7 @@ class TestSmallCliFlows:
         fake_webbrowser = type("FakeWebbrowser", (), {"open": lambda self, url: opened.setdefault("url", url)})()
         monkeypatch.setitem(sys.modules, "webbrowser", fake_webbrowser)
 
-        cli.cmd_open(type("Args", (), {"session": "missing"})())
+        cli.cmd_open(type("Args", (), {"session": "missing", "provider": "modal"})())
 
         assert opened == {}
         assert "not found" in capsys.readouterr().out

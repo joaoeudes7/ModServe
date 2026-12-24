@@ -88,12 +88,12 @@ AUTH_LOGO = """
 
 GPU_TIERS = {
     "CPU": {"vram": 64, "cost_per_hour": 0.10, "rank": 0},
-    "T4": {"vram": 16, "cost_per_hour": 0.50, "rank": 1},
+    "T4": {"vram": 16, "cost_per_hour": 0.59, "rank": 1},
     "L4": {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
-    "A10G": {"vram": 24, "cost_per_hour": 1.20, "rank": 3},
-    "A100": {"vram": 40, "cost_per_hour": 2.50, "rank": 4},
-    "A100-80GB": {"vram": 80, "cost_per_hour": 3.00, "rank": 5},
-    "H100": {"vram": 80, "cost_per_hour": 4.00, "rank": 6},
+    "A10G": {"vram": 24, "cost_per_hour": 0.99, "rank": 3},
+    "A100": {"vram": 40, "cost_per_hour": 2.19, "rank": 4},
+    "A100-80GB": {"vram": 80, "cost_per_hour": 2.69, "rank": 5},
+    "H100": {"vram": 80, "cost_per_hour": 3.95, "rank": 6},
 }
 
 GPU_CLASS_MAP = {
@@ -1286,15 +1286,85 @@ def live_dashboard(
     return killed[0]
 
 
-def cmd_auth(args: argparse.Namespace) -> None:
+def _resolve_provider(args: argparse.Namespace):
+    from src.providers import get_provider, resolve_provider_name
+
+    raw = getattr(args, "provider", "") or ""
+    try:
+        name = resolve_provider_name(raw)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    return get_provider(name)
+
+
+def cmd_providers(args: argparse.Namespace) -> None:
     del args
-    print()
-    print(AUTH_LOGO)
-    print()
-    subprocess.run(["modal", "setup"])
+    from rich.console import Console
+    from rich.table import Table
+
+    from src.providers import (
+        PROVIDER_ENV_VAR,
+        get_config_path,
+        get_provider_config_path,
+        list_providers,
+        load_default_provider,
+    )
+
+    default_provider = load_default_provider() or os.environ.get(PROVIDER_ENV_VAR, "") or "(none)"
+    table = Table(title="Supported Providers", expand=True)
+    table.add_column("Aspect", style="bold")
+    providers = list_providers()
+    for p in providers:
+        table.add_column(f"{p.info.display_name} ({p.info.name})")
+
+    table.add_row("Focus", *(p.info.focus for p in providers))
+    table.add_row("Free tier / credits", *(p.info.free_tier for p in providers))
+    table.add_row("Paid plans", *(p.info.paid_plans for p in providers))
+    table.add_row("Idle behavior", *(p.info.idle_behavior for p in providers))
+    table.add_row("GPUs", *(p.info.gpus for p in providers))
+    table.add_row("Credit expiry", *(p.info.credit_expiry for p in providers))
+    table.add_row("deploy", *("yes" if p.info.supports_deploy else "no" for p in providers))
+    table.add_row("extend", *("yes" if p.info.supports_extend else "no" for p in providers))
+    table.add_row("Persistent Volumes", *("yes" if p.info.supports_persistent_volumes else "no" for p in providers))
+    table.add_row("Config file", *(str(get_provider_config_path(p.info.name)) for p in providers))
+
+    Console().print(table)
+    print(f"\n  Default provider: {default_provider} (config: {get_config_path()})")
+    print(f"  Override with: --provider <name>, {PROVIDER_ENV_VAR}=<name>, or `modserve use <name>`")
+
+
+def cmd_use(args: argparse.Namespace) -> None:
+    from src.providers import save_default_provider
+
+    try:
+        path = save_default_provider(args.provider)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    print(f"  Default provider set to '{args.provider.lower()}' ({path}).")
+
+
+def cmd_usage(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    provider.usage()
+
+
+def cmd_auth(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.name == "modal":
+        print()
+        print(AUTH_LOGO)
+        print()
+    provider.auth()
 
 
 def cmd_deploy(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.name == "colab":
+        provider.deploy()
+        sys.exit(1)
+
     if not ensure_auth():
         sys.exit(1)
 
@@ -1347,6 +1417,47 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.name == "colab":
+        if not provider.ensure_auth():
+            sys.exit(1)
+        selection = resolve_model_selection(args)
+        try:
+            requested_gpu = "CPU" if getattr(args, "cpu", False) else (args.gpu or "T4")
+            gpu_tier = provider.normalize_gpu(requested_gpu)
+        except ValueError as exc:
+            print(f"  {exc}")
+            sys.exit(1)
+        try:
+            timeout_secs = parse_duration(args.timeout)
+        except ValueError:
+            print(f"  Invalid duration: {args.timeout}")
+            sys.exit(1)
+        model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
+        gpu_vram = provider.info.gpu_tiers.get(gpu_tier, {}).get("vram", 0)
+        if gpu_vram and (model_info.get("file_size_gb") is not None or model_info.get("params_b") is not None):
+            req_vram = (
+                estimate_vram_from_file_size(model_info["file_size_gb"], args.ctx_size, args.cache_type_k)
+                if model_info.get("file_size_gb") is not None
+                else estimate_gguf_vram(model_info["params_b"], args.ctx_size)
+            )
+            if req_vram > gpu_vram * 0.85 and not args.force:
+                print(f"\n  Model needs ~{math.ceil(req_vram)} GB VRAM, but Colab {gpu_tier} has {gpu_vram} GB.")
+                print("  Try a smaller --ctx-size, a stronger --gpu, or add --force to bypass.\n")
+                sys.exit(1)
+        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port)
+        cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
+        est_cu = cu_rate * (timeout_secs / 3600)
+        print(f"  Provider: {provider.info.display_name} (colab)")
+        print(f"  GPU:      {gpu_tier} (~{cu_rate:.1f} CUs/h)")
+        print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
+        print()
+        prompt_for_confirmation(args.yes)
+        code = provider.run(config, keep_alive=args.keep_alive)
+        if code != 0:
+            sys.exit(code)
+        return
+
     if not ensure_auth():
         sys.exit(1)
 
@@ -1415,8 +1526,7 @@ def session_url_from_record(sid: str, record: dict[str, Any]) -> str:
     )
 
 
-def cmd_ps(args: argparse.Namespace) -> None:
-    del args
+def cmd_ps_modal() -> None:
     if not ensure_auth():
         sys.exit(1)
 
@@ -1437,11 +1547,10 @@ def cmd_ps(args: argparse.Namespace) -> None:
         print(f"  {str(sid):20s}  {str(model):40s}  {str(gpu):6s}  llamacpp  {str(timeout)+'s':8s}  {url}  {tag}")
 
 
-def cmd_cancel(args: argparse.Namespace) -> None:
+def cancel_modal_session(sid: str) -> None:
     if not ensure_auth():
         sys.exit(1)
 
-    sid = resolve_session_id(args.session)
     sessions = get_sessions()
     config = sessions.get(sid)
     if not config:
@@ -1452,13 +1561,12 @@ def cmd_cancel(args: argparse.Namespace) -> None:
     print(f"  Session '{sid}' cancelled.")
 
 
-def cmd_open(args: argparse.Namespace) -> None:
+def open_modal_session(sid: str) -> None:
     if not ensure_auth():
         sys.exit(1)
 
     import webbrowser
 
-    sid = resolve_session_id(args.session)
     sessions = get_sessions()
     record = sessions.get(sid)
     if not record:
@@ -1469,7 +1577,29 @@ def cmd_open(args: argparse.Namespace) -> None:
     print(f"  Opened: {url}")
 
 
+def cmd_ps(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    provider.ps()
+
+
+def cmd_cancel(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    sid = resolve_session_id(args.session)
+    provider.cancel(sid)
+
+
+def cmd_open(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    sid = resolve_session_id(args.session)
+    provider.open(sid)
+
+
 def cmd_extend(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.name == "colab":
+        provider.extend()
+        sys.exit(1)
+
     if not ensure_auth():
         sys.exit(1)
 
@@ -1484,28 +1614,56 @@ def cmd_extend(args: argparse.Namespace) -> None:
     print(f"  Session '{sid}' extended by {args.time}.")
 
 
+def _provider_choices() -> tuple[str, ...]:
+    from src.providers import PROVIDERS
+
+    return tuple(PROVIDERS.keys())
+
+
+def _add_provider_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--provider",
+        choices=_provider_choices(),
+        default="",
+        help="Compute provider (or set MODSERVE_PROVIDER / run `modserve use <provider>`)",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Deploy any Hugging Face GGUF model as a private OpenAI-compatible API on Modal.",
+        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s run --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
-  %(prog)s run --gguf-model Qwen/Qwen2.5-7B-Instruct-GGUF:qwen2.5-7b-instruct-q4_k_m.gguf --timeout 2h
-  %(prog)s run --gguf-model unsloth/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-Q2_K_XL.gguf --timeout 2h
-  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --cache-type-k turbo4 --cache-type-v turbo4
-  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --keep-alive
-  %(prog)s deploy --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
+  %(prog)s providers
+  %(prog)s use modal
+  %(prog)s run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
+  %(prog)s run --provider colab --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
+  %(prog)s deploy --provider modal --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
+  %(prog)s usage --provider colab
 
-First time? Run:  %(prog)s auth
+First time? Run:  %(prog)s auth --provider modal   (or colab)
 """,
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("auth", help="Authenticate with Modal (opens browser)").set_defaults(func=cmd_auth)
+    sub.add_parser("providers", help="Compare supported providers and show default").set_defaults(func=cmd_providers)
 
-    deploy_parser = sub.add_parser("deploy", help="Deploy the Modal app as a persistent web endpoint")
+    use_parser = sub.add_parser("use", help="Save the default compute provider")
+    use_parser.add_argument("provider", choices=_provider_choices(), help="Provider name")
+    use_parser.set_defaults(func=cmd_use)
+
+    usage_parser = sub.add_parser("usage", help="Show provider quota/compute-unit usage")
+    _add_provider_arg(usage_parser)
+    usage_parser.set_defaults(func=cmd_usage)
+
+    auth_parser = sub.add_parser("auth", help="Authenticate with the selected provider")
+    _add_provider_arg(auth_parser)
+    auth_parser.set_defaults(func=cmd_auth)
+
+    deploy_parser = sub.add_parser("deploy", help="Deploy as a persistent web endpoint (Modal)")
+    _add_provider_arg(deploy_parser)
     deploy_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
     deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     deploy_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
@@ -1531,6 +1689,7 @@ First time? Run:  %(prog)s auth
     deploy_parser.set_defaults(func=cmd_deploy)
 
     run_parser = sub.add_parser("run", help="Start an inference session")
+    _add_provider_arg(run_parser)
     run_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
     run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     run_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
@@ -1557,17 +1716,22 @@ First time? Run:  %(prog)s auth
     run_parser.set_defaults(sift=True)
     run_parser.set_defaults(func=cmd_run)
 
-    sub.add_parser("ps", help="List active sessions").set_defaults(func=cmd_ps)
+    ps_parser = sub.add_parser("ps", help="List active sessions")
+    _add_provider_arg(ps_parser)
+    ps_parser.set_defaults(func=cmd_ps)
 
     cancel_parser = sub.add_parser("cancel", help="Cancel a running session")
+    _add_provider_arg(cancel_parser)
     cancel_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     cancel_parser.set_defaults(func=cmd_cancel)
 
     open_parser = sub.add_parser("open", help="Open session URL in browser")
+    _add_provider_arg(open_parser)
     open_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     open_parser.set_defaults(func=cmd_open)
 
-    extend_parser = sub.add_parser("extend", help="Extend a running session by N minutes")
+    extend_parser = sub.add_parser("extend", help="Extend a running session by N minutes (Modal)")
+    _add_provider_arg(extend_parser)
     extend_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     extend_parser.add_argument("--time", "-t", default="30m", help="Duration to extend: 30m, 1h, 2h (default: 30m)")
     extend_parser.set_defaults(func=cmd_extend)
