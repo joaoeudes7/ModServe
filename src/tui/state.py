@@ -152,8 +152,60 @@ def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str =
     return f"${rate:.2f}/h (${rate * hours:.2f} max)"
 
 
+def parse_slash_command(raw: str) -> tuple[str, str]:
+    """Parse a slash command like '/provider colab' -> ('provider', 'colab')."""
+    text = raw.strip()
+    if text.startswith(("/", ":")):
+        text = text[1:].strip()
+    if not text:
+        return "", ""
+    parts = text.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return cmd, arg
+
+
+def build_run_argv(
+    provider_name: str,
+    model_id: str,
+    gpu: str = DEFAULT_PRESET_GPU,
+    timeout: str = DEFAULT_PRESET_TIMEOUT,
+    cache: str = DEFAULT_PRESET_CACHE,
+    gguf_filename: str = "",
+    ctx_size: str = "220k",
+    api_key: str = "",
+    hf_token: str = "",
+) -> list[str]:
+    model_spec = f"{model_id}:{gguf_filename}" if gguf_filename else model_id
+    cmd = [
+        "modserve",
+        "run",
+        "--provider",
+        provider_name,
+        "--gguf-model",
+        model_spec,
+        "--gpu",
+        gpu,
+        "--timeout",
+        timeout,
+        "--ctx-size",
+        ctx_size,
+        "--cache-type-k",
+        cache,
+        "--cache-type-v",
+        cache,
+        "--yes",
+    ]
+    if api_key:
+        cmd += ["--api-key", api_key]
+    if hf_token:
+        cmd += ["--hf-token", hf_token]
+    return cmd
+
+
 __all__ = [
     "ProviderStatus",
+    "build_run_argv",
     "estimate_preset_cost",
     "get_active_provider_name",
     "get_all_provider_statuses",
@@ -162,6 +214,7 @@ __all__ = [
     "get_presets",
     "get_provider_status",
     "load_provider_config",
+    "parse_slash_command",
     "save_global_settings",
     "save_preset",
     "save_provider_config",

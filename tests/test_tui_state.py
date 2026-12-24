@@ -47,3 +47,25 @@ class TestTuiState:
         assert status.ready is False
         assert status.badge == "[colab: SETUP]"
         assert "google-colab-cli" in status.install_hint
+
+    def test_parse_slash_command(self):
+        assert state.parse_slash_command("/provider colab") == ("provider", "colab")
+        assert state.parse_slash_command(":settings") == ("settings", "")
+        assert state.parse_slash_command("") == ("", "")
+
+    def test_build_run_argv(self):
+        argv = state.build_run_argv(
+            "colab",
+            "Qwen/Qwen3.5-4B-GGUF",
+            gpu="T4",
+            timeout="2h",
+            cache="turbo4",
+            gguf_filename="model.gguf",
+            api_key="secret",
+            hf_token="hf_tok",
+        )
+        assert argv[:5] == ["modserve", "run", "--provider", "colab", "--gguf-model"]
+        assert "Qwen/Qwen3.5-4B-GGUF:model.gguf" in argv
+        assert "--api-key" in argv
+        assert "--hf-token" in argv
+        assert "--yes" in argv

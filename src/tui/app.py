@@ -1,17 +1,249 @@
 from __future__ import annotations
 
+import re
+import subprocess
+import sys
+import threading
+from typing import Any
+
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
-from textual.widgets import Footer, Header, Static
+from textual.containers import Horizontal, Vertical
+from textual.screen import Screen
+from textual.widgets import Footer, Header, Input, Log, Static
+
+from src.providers import PROVIDERS
 
 from .state import (
+    build_run_argv,
     estimate_preset_cost,
     get_active_provider_name,
     get_all_provider_statuses,
     get_config_path,
+    get_hf_token,
     get_presets,
+    get_provider_status,
+    load_provider_config,
+    parse_slash_command,
+    save_global_settings,
+    save_preset,
+    save_provider_config,
 )
+
+_URL_RE = re.compile(
+    r"https://(?:[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(?:-dev)?\.(?:[A-Za-z-]+\.)?modal\.(?:direct|run)|[A-Za-z0-9-]+\.trycloudflare\.com)"
+)
+
+
+class SettingsScreen(Screen[None]):
+    """Global & per-provider settings (HF token, API keys, defaults)."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Back"),
+        Binding("ctrl+s", "save", "Save"),
+    ]
+
+    def __init__(self, active_provider: str) -> None:
+        super().__init__()
+        self.active_provider = active_provider
+
+    def compose(self) -> ComposeResult:
+        modal_cfg = load_provider_config("modal")
+        colab_cfg = load_provider_config("colab")
+        yield Header(show_clock=False)
+        yield Vertical(
+            Static("[bold]SETTINGS & PROVIDERS[/]   [dim]Ctrl+S save  |  Esc back[/]"),
+            Static(f"\n[bold]GLOBAL[/] ({get_config_path()})"),
+            Input(value=self.active_provider, placeholder="modal | colab", id="default-provider"),
+            Input(value=get_hf_token(), placeholder="HF token (hf_...)", password=True, id="hf-token"),
+            Static(f"\n[bold]MODAL[/] ({get_provider_status('modal').badge})"),
+            Input(value=str(modal_cfg.get("api_key", "")), placeholder="Modal server API key", password=True, id="modal-key"),
+            Horizontal(
+                Input(value=str(modal_cfg.get("default_gpu", "T4")), placeholder="GPU", id="modal-gpu"),
+                Input(value=str(modal_cfg.get("default_timeout", "4h")), placeholder="Timeout", id="modal-timeout"),
+            ),
+            Static(f"\n[bold]COLAB[/] ({get_provider_status('colab').badge})"),
+            Input(value=str(colab_cfg.get("api_key", "")), placeholder="Colab server API key", password=True, id="colab-key"),
+            Horizontal(
+                Input(value=str(colab_cfg.get("default_gpu", "T4")), placeholder="GPU", id="colab-gpu"),
+                Input(value=str(colab_cfg.get("default_timeout", "4h")), placeholder="Timeout", id="colab-timeout"),
+            ),
+        )
+        yield Footer()
+
+    def action_save(self) -> None:
+        default_provider = self.query_one("#default-provider", Input).value.strip().lower()
+        hf_token = self.query_one("#hf-token", Input).value.strip()
+        if default_provider and default_provider not in PROVIDERS:
+            self.notify(f"Unknown provider: {default_provider}", severity="error")
+            return
+        save_global_settings(default_provider or self.active_provider, hf_token)
+        save_provider_config("modal", {
+            "api_key": self.query_one("#modal-key", Input).value.strip(),
+            "default_gpu": self.query_one("#modal-gpu", Input).value.strip() or "T4",
+            "default_timeout": self.query_one("#modal-timeout", Input).value.strip() or "4h",
+        })
+        save_provider_config("colab", {
+            "api_key": self.query_one("#colab-key", Input).value.strip(),
+            "default_gpu": self.query_one("#colab-gpu", Input).value.strip() or "T4",
+            "default_timeout": self.query_one("#colab-timeout", Input).value.strip() or "4h",
+        })
+        self.app.active_provider = default_provider or self.active_provider  # type: ignore[attr-defined]
+        self.notify("Settings saved.")
+        self.app.pop_screen()
+
+
+class PickerScreen(Screen[None]):
+    """Model / GPU / timeout picker with live cost estimate."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Back"),
+        Binding("ctrl+p", "save_preset", "Save Preset"),
+    ]
+
+    def __init__(self, provider_name: str, preset: dict[str, Any]) -> None:
+        super().__init__()
+        self.provider_name = provider_name
+        self.preset = preset
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=False)
+        yield Vertical(
+            Static(f"[bold]RUN / MODEL PICKER[/]   provider: [bold]{self.provider_name}[/]"),
+            Input(value=str(self.preset.get("model_id", "")), placeholder="HF model repo", id="model-id"),
+            Input(value=str(self.preset.get("gguf_filename", "")), placeholder="GGUF filename (optional)", id="gguf-file"),
+            Horizontal(
+                Input(value=str(self.preset.get("gpu", "T4")), placeholder="GPU tier", id="gpu"),
+                Input(value=str(self.preset.get("timeout", "4h")), placeholder="Timeout", id="timeout"),
+                Input(value=str(self.preset.get("cache", "turbo4")), placeholder="KV cache", id="cache"),
+            ),
+            Static("", id="estimate"),
+            Static("[dim]Enter launch  |  Ctrl+P save preset  |  Esc back[/]"),
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._update_estimate()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        del event
+        self._update_estimate()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        del event
+        self._launch()
+
+    def _current(self) -> dict[str, str]:
+        return {
+            "model_id": self.query_one("#model-id", Input).value.strip(),
+            "gguf_filename": self.query_one("#gguf-file", Input).value.strip(),
+            "gpu": self.query_one("#gpu", Input).value.strip() or "T4",
+            "timeout": self.query_one("#timeout", Input).value.strip() or "4h",
+            "cache": self.query_one("#cache", Input).value.strip() or "turbo4",
+        }
+
+    def _update_estimate(self) -> None:
+        cur = self._current()
+        cost = estimate_preset_cost(self.provider_name, cur["gpu"], cur["timeout"])
+        info = PROVIDERS[self.provider_name].info
+        self.query_one("#estimate", Static).update(
+            f"\n  Estimate: {cost}  |  deploy: {'yes' if info.supports_deploy else 'no'}  |  extend: {'yes' if info.supports_extend else 'no'}\n"
+        )
+
+    def action_save_preset(self) -> None:
+        cur = self._current()
+        if not cur["model_id"]:
+            self.notify("Model repo is required.", severity="error")
+            return
+        save_preset(cur)
+        self.notify(f"Saved preset: {cur['model_id']}")
+
+    def _launch(self) -> None:
+        cur = self._current()
+        if not cur["model_id"]:
+            self.notify("Model repo is required.", severity="error")
+            return
+        self.app.push_screen(SessionScreen(self.provider_name, cur))
+
+
+class SessionScreen(Screen[None]):
+    """Live session output viewer streaming the CLI subprocess."""
+
+    BINDINGS = [
+        Binding("escape", "stop_and_back", "Stop & Back"),
+        Binding("x", "stop_session", "Stop"),
+    ]
+
+    def __init__(self, provider_name: str, preset: dict[str, Any]) -> None:
+        super().__init__()
+        self.provider_name = provider_name
+        self.preset = preset
+        self._proc: subprocess.Popen[str] | None = None
+        self._url: str = ""
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=False)
+        yield Vertical(
+            Static(
+                f"[bold]SESSION[/]  provider: {self.provider_name}  model: {self.preset.get('model_id')}  gpu: {self.preset.get('gpu', 'T4')}",
+                id="session-head",
+            ),
+            Static("  Status: starting...", id="session-url"),
+            Log(id="session-log", highlight=False),
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        prov_cfg = load_provider_config(self.provider_name)
+        argv = build_run_argv(
+            self.provider_name,
+            str(self.preset.get("model_id", "")),
+            gpu=str(self.preset.get("gpu", "T4")),
+            timeout=str(self.preset.get("timeout", "4h")),
+            cache=str(self.preset.get("cache", "turbo4")),
+            gguf_filename=str(self.preset.get("gguf_filename", "")),
+            api_key=str(prov_cfg.get("api_key", "")),
+            hf_token=get_hf_token(),
+        )
+        if argv[0] == "modserve":
+            argv = [sys.executable, "-m", "src.cli", *argv[1:]]
+        log = self.query_one("#session-log", Log)
+        log.write_line(f"$ {' '.join(argv)}")
+        threading.Thread(target=self._run_proc, args=(argv,), daemon=True).start()
+
+    def _run_proc(self, argv: list[str]) -> None:
+        try:
+            self._proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self.app.call_from_thread(self._append_line, line.rstrip("\n"))
+            rc = self._proc.wait()
+            self.app.call_from_thread(self._append_line, f"[exit code {rc}]")
+        except Exception as exc:
+            self.app.call_from_thread(self._append_line, f"[error: {exc}]")
+
+    def _append_line(self, line: str) -> None:
+        self.query_one("#session-log", Log).write_line(line)
+        match = _URL_RE.search(line)
+        if match and not self._url:
+            self._url = match.group(0)
+            self.query_one("#session-url", Static).update(
+                f"  URL: [bold green]{self._url}[/]  (API: {self._url}/v1/chat/completions)"
+            )
+
+    def action_stop_session(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            self.notify("Stopping session...")
+
+    def action_stop_and_back(self) -> None:
+        self.action_stop_session()
+        self.app.pop_screen()
 
 
 class ModserveApp(App[None]):
@@ -20,9 +252,13 @@ class ModserveApp(App[None]):
     TITLE = "modserve ui"
     BINDINGS = [
         Binding("q", "quit", "Quit"),
+        Binding("enter", "launch_preset", "Launch"),
         Binding("p", "toggle_provider", "Provider"),
+        Binding("m", "open_picker", "Model"),
+        Binding("s", "open_settings", "Settings"),
         Binding("c", "connect_missing", "Connect"),
         Binding("r", "refresh_status", "Re-check"),
+        Binding("/", "focus_command", "Command"),
     ]
 
     def __init__(self) -> None:
@@ -36,10 +272,16 @@ class ModserveApp(App[None]):
             Static("", id="presets"),
             Static("", id="providers"),
             Static("", id="footer-info"),
+            Input(placeholder="/run  /provider colab  /settings  /connect colab  /quit", id="cmd-input"),
         )
         yield Footer()
 
     def on_mount(self) -> None:
+        self._render_view()
+        if not any(s.ready for s in get_all_provider_statuses()):
+            self.push_screen(SettingsScreen(self.active_provider))
+
+    def on_screen_resume(self) -> None:
         self._render_view()
 
     def _render_view(self) -> None:
@@ -49,7 +291,7 @@ class ModserveApp(App[None]):
             f"{badge_line}    active: [bold]{self.active_provider}[/]"
         )
 
-        preset_lines = ["[bold]PRESETS[/]"]
+        preset_lines = ["[bold]PRESETS[/] [dim](Enter to launch)[/]"]
         for idx, preset in enumerate(get_presets()):
             marker = ">" if idx == 0 else " "
             gpu = str(preset.get("gpu", "T4"))
@@ -73,16 +315,53 @@ class ModserveApp(App[None]):
         self.query_one("#providers", Static).update("\n".join(provider_lines))
 
         self.query_one("#footer-info", Static).update(
-            f"\n  Config: {get_config_path()}"
+            f"\n  Config: {get_config_path()}\n"
         )
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "cmd-input":
+            return
+        cmd, arg = parse_slash_command(event.value)
+        event.input.value = ""
+        if cmd in ("quit", "exit", "q"):
+            self.exit()
+        elif cmd in ("settings", "config", "s"):
+            self.action_open_settings()
+        elif cmd in ("run", "launch"):
+            self.action_launch_preset()
+        elif cmd in ("model", "picker", "m"):
+            self.action_open_picker()
+        elif cmd == "provider" and arg in PROVIDERS:
+            self.active_provider = arg
+            self._render_view()
+        elif cmd == "connect":
+            self.action_connect_missing()
+        elif cmd:
+            self.notify(f"Unknown command: /{cmd}", severity="warning")
+
+    def action_focus_command(self) -> None:
+        self.query_one("#cmd-input", Input).focus()
+
+    def action_launch_preset(self) -> None:
+        preset = get_presets()[0]
+        self.push_screen(SessionScreen(self.active_provider, preset))
+
+    def action_open_picker(self) -> None:
+        self.push_screen(PickerScreen(self.active_provider, get_presets()[0]))
+
+    def action_open_settings(self) -> None:
+        self.push_screen(SettingsScreen(self.active_provider))
 
     def action_toggle_provider(self) -> None:
         names = [s.name for s in get_all_provider_statuses()]
         if not names:
             return
         idx = names.index(self.active_provider) if self.active_provider in names else 0
-        self.active_provider = names[(idx + 1) % len(names)]
+        next_name = names[(idx + 1) % len(names)]
+        self.active_provider = next_name
         self._render_view()
+        if not get_provider_status(next_name).ready:
+            self.action_connect_missing()
 
     def action_refresh_status(self) -> None:
         self._render_view()
