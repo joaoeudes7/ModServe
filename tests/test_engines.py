@@ -22,6 +22,9 @@ class TestLlamaCppEngine:
             def run_commands(self, *args, **kwargs):
                 return self
 
+            def apt_install(self, *args, **kwargs):
+                return self
+
             def pip_install(self, *packages):
                 called["packages"] = packages
                 return self
@@ -101,6 +104,36 @@ class TestLlamaCppEngine:
         assert "--no-mmap" in cmd
         assert "--mlock" in cmd
         assert "--cache-ram" in cmd
+
+    def test_serve_cmd_uses_model_free_speculative_decoding(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/model.gguf")
+
+        assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
+
+    def test_serve_cmd_with_dflash_model(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd(
+            "ggml-org/Qwen3.8-27B-GGUF:Q4_K_M",
+            dflash_model="incoai/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M",
+            spec_type="draft-dflash",
+            spec_draft_n_max=7,
+        )
+
+        assert cmd[cmd.index("-hfd") + 1] == "incoai/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M"
+        assert cmd[cmd.index("--spec-type") + 1] == "draft-dflash"
+        assert cmd[cmd.index("--spec-draft-n-max") + 1] == "7"
+        assert cmd.index("-hfd") < cmd.index("--spec-type")
+
+    def test_serve_cmd_reuses_cached_prompt_chunks(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/model.gguf")
+
+        assert "--cache-prompt" in cmd
+        assert cmd[cmd.index("--cache-reuse") + 1] == "256"
+        assert cmd[cmd.index("--cache-ram") + 1] == "1024"
+        assert "--cache-idle-slots" in cmd
+        assert "--kv-unified" in cmd
 
     def test_serve_cmd_ctx_size(self):
         engine = LlamaCppEngine()

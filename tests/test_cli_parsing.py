@@ -65,6 +65,17 @@ class TestFmt:
         assert fmt(7200) == "02:00:00"
 
 
+class TestRecoverableServerErrors:
+    def test_oom_waits_for_replacement_container(self):
+        assert cli.is_recoverable_server_error("GPU out of memory (OOM)") is True
+
+    def test_runner_kill_waits_for_replacement_container(self):
+        assert cli.is_recoverable_server_error("Server process killed (OOM or segfault)") is True
+
+    def test_other_runtime_error_remains_fatal(self):
+        assert cli.is_recoverable_server_error("Modal runtime crashed") is False
+
+
 class TestGpuUrlName:
     def test_known_gpu(self):
         assert gpu_url_name("T4") == "t4"
@@ -96,10 +107,17 @@ class TestMakeUrl:
         assert make_api_url("ws", "T4", "blue") == "https://ws--llm-t4.us-east.modal.direct/v1/chat/completions?s=blue"
 
     def test_dev_url_omits_session_query(self):
-        assert cli.make_dev_url("ws", "T4", "blue") == "https://ws--llm-t4-dev.us-east.modal.direct"
+        assert cli.make_dev_url("ws", "T4", "blue") == "https://ws--llm-blue-t4-dev.us-east.modal.direct"
 
     def test_dev_api_url(self):
-        assert make_api_url("ws", "T4", "blue", dev=True) == "https://ws--llm-t4-dev.us-east.modal.direct/v1/chat/completions"
+        assert make_api_url("ws", "T4", "blue", dev=True) == "https://ws--llm-blue-t4-dev.us-east.modal.direct/v1/chat/completions"
+
+    def test_dev_url_combines_suffix_and_session(self):
+        assert cli.make_dev_url("ws", "L4", "blue", "prod") == "https://ws--llm-prod-blue-l4-dev.us-east.modal.direct"
+
+    def test_dev_process_uses_session_specific_app(self):
+        env = cli.build_modal_serve_dev_env("prod", "blue", "L4")
+        assert env["MODERVE_SUFFIX"] == "prod-blue"
 
     def test_extract_modal_dev_base_url(self):
         lines = [
@@ -107,6 +125,13 @@ class TestMakeUrl:
             "flash service endpoint for Hello => https://joaoeudes7--llm-l4-dev.us-east.modal.direct",
         ]
         assert extract_modal_dev_base_url(lines) == "https://joaoeudes7--llm-l4-dev.us-east.modal.direct"
+
+    def test_extract_modal_dev_base_url_modal_run(self):
+        lines = [
+            "some log line",
+            "Created Web Function URL for l4.web => https://joaoeudes7--llm-l4-web-dev.modal.run",
+        ]
+        assert extract_modal_dev_base_url(lines) == "https://joaoeudes7--llm-l4-web-dev.modal.run"
 
     def test_make_api_url_from_real_base(self):
         assert make_api_url_from_base("https://joaoeudes7--llm-l4-dev.us-east.modal.direct", "current") == "https://joaoeudes7--llm-l4-dev.us-east.modal.direct/v1/chat/completions"
@@ -167,7 +192,7 @@ class TestCheckGpuFit:
 
 class TestGpuTiers:
     def test_gpu_tiers_structure(self):
-        assert len(GPU_TIERS) == 6
+        assert len(GPU_TIERS) == 7
         for name, info in GPU_TIERS.items():
             assert "vram" in info
             assert "cost_per_hour" in info
@@ -175,10 +200,10 @@ class TestGpuTiers:
 
     def test_gpu_tiers_ordered(self):
         ranks = [info["rank"] for info in GPU_TIERS.values()]
-        assert ranks == [1, 2, 3, 4, 5, 6]
+        assert ranks == [0, 1, 2, 3, 4, 5, 6]
 
     def test_gpu_class_map(self):
-        assert len(GPU_CLASS_MAP) == 6
+        assert len(GPU_CLASS_MAP) == 7
         assert set(GPU_CLASS_MAP.keys()) == set(GPU_TIERS.keys())
 
 
@@ -260,7 +285,15 @@ class TestCliHelpers:
             "ctx_size": 65536,
             "ctk": "turbo4",
             "ctv": "turbo4",
-            "headroom": True,
+            "batch_size": 8192,
+            "ubatch_size": 2048,
+            "dflash_model": "",
+            "spec_type": "ngram-mod",
+            "spec_draft_n_max": 7,
+            "ngl": 999,
+            "max_containers": 1,
+            "sift": True,
+            "cancelled": False,
         }
 
     def test_build_session_config_default_cache_types(self):
@@ -309,7 +342,7 @@ class TestMainDispatch:
         args = called["args"]
         assert args.command == "run"
         assert args.gguf_model == "org/model"
-        assert args.timeout == "1h"
+        assert args.timeout == "4h"
         assert args.yes is False
         assert args.cache_type_k == "turbo4"
         assert args.cache_type_v == "turbo4"
@@ -375,7 +408,7 @@ class TestMainDispatch:
 
         assert exc_info.value.code == 2
 
-    def test_run_command_headroom_enabled_by_default(self, monkeypatch):
+    def test_run_command_sift_enabled_by_default(self, monkeypatch):
         called = {}
 
         def fake_run(args):
@@ -386,7 +419,7 @@ class TestMainDispatch:
 
         cli.main()
 
-        assert called["args"].headroom is True
+        assert called["args"].sift is True
 
     def test_run_command_no_headroom_flag(self, monkeypatch):
         called = {}
@@ -395,11 +428,11 @@ class TestMainDispatch:
             called["args"] = args
 
         monkeypatch.setattr(cli, "cmd_run", fake_run)
-        monkeypatch.setattr("sys.argv", ["modserve", "run", "--gguf-model", "org/model", "--no-headroom"])
+        monkeypatch.setattr("sys.argv", ["modserve", "run", "--gguf-model", "org/model", "--no-sift"])
 
         cli.main()
 
-        assert called["args"].headroom is False
+        assert called["args"].sift is False
 
     def test_deploy_command_no_headroom_flag(self, monkeypatch):
         called = {}
@@ -408,8 +441,8 @@ class TestMainDispatch:
             called["args"] = args
 
         monkeypatch.setattr(cli, "cmd_deploy", fake_deploy)
-        monkeypatch.setattr("sys.argv", ["modserve", "deploy", "--gguf-model", "org/model", "--no-headroom"])
+        monkeypatch.setattr("sys.argv", ["modserve", "deploy", "--gguf-model", "org/model", "--no-sift"])
 
         cli.main()
 
-        assert called["args"].headroom is False
+        assert called["args"].sift is False

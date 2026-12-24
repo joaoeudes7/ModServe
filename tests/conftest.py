@@ -28,6 +28,9 @@ class _FakeImage:
     def env(self, *args, **kwargs):
         return self
 
+    def apt_install(self, *args, **kwargs):
+        return self
+
     def run_commands(self, *args, **kwargs):
         return self
 
@@ -36,8 +39,13 @@ class _FakeImage:
 
 
 def _make_fake_modal():
+    def concurrent(**kwargs):
+        del kwargs
+        return lambda obj: obj
+
     return types.SimpleNamespace(
         Image=_FakeImage,
+        concurrent=concurrent,
         config=types.SimpleNamespace(_profile=types.SimpleNamespace(active_workspace="test-ws")),
         exception=types.SimpleNamespace(ApiError=RuntimeError),
     )

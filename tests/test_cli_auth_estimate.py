@@ -128,6 +128,41 @@ class TestSmallCliFlows:
         assert opened == {}
         assert "not found" in capsys.readouterr().out
 
+    def test_extend_session_safe_sets_extended_until(self, monkeypatch):
+        sessions = {"blue": {"model_id": "org/model", "timeout": 3600}}
+        monkeypatch.setattr(cli, "get_sessions", lambda: sessions)
+
+        ok = cli.extend_session_safe("blue", 1800)
+
+        assert ok is True
+        assert sessions["blue"]["extended_until"] > 0
+
+    def test_extend_session_safe_reports_failure(self, monkeypatch):
+        def boom():
+            raise RuntimeError("modal unreachable")
+
+        monkeypatch.setattr(cli, "get_sessions", boom)
+
+        assert cli.extend_session_safe("blue", 1800) is False
+
+    def test_dashboard_remaining_warns_under_five_minutes(self):
+        state = cli.DashboardState(start=0.0, hourly_cost=0.5, last_render=0.0)
+        panel = cli.build_dashboard_table(
+            "http://u", "org/model", "T4", remaining=240, elapsed=3360, state=state, ignore_sleep=False
+        )
+        labels = panel.renderable.columns[0]._cells
+        values = panel.renderable.columns[1]._cells
+        assert values[labels.index("Remaining")] == "[bold yellow]00:04:00[/]"
+
+    def test_dashboard_remaining_plain_above_five_minutes(self):
+        state = cli.DashboardState(start=0.0, hourly_cost=0.5, last_render=0.0)
+        panel = cli.build_dashboard_table(
+            "http://u", "org/model", "T4", remaining=600, elapsed=3000, state=state, ignore_sleep=False
+        )
+        labels = panel.renderable.columns[0]._cells
+        values = panel.renderable.columns[1]._cells
+        assert values[labels.index("Remaining")] == "[bold]00:10:00[/]"
+
     def test_estimate_invalid_json(self, monkeypatch, tmp_path):
         import huggingface_hub
         invalid_path = tmp_path / "config.json"
