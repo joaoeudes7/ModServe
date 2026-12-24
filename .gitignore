@@ -12,3 +12,5 @@ dist/
 .DS_Store
 .modal/
 .modal.toml
+.local/
+.commandcode/
