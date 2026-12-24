@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass
+from typing import Any
+
+from src.providers import (
+    PROVIDERS,
+    get_config_path,
+    get_provider_config_path,
+    load_config,
+    load_default_provider,
+    load_provider_config,
+    save_config,
+    save_default_provider,
+    save_provider_config,
+)
+
+DEFAULT_PRESET_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+DEFAULT_PRESET_GPU = "T4"
+DEFAULT_PRESET_TIMEOUT = "4h"
+DEFAULT_PRESET_CACHE = "turbo4"
+
+
+@dataclass(frozen=True)
+class ProviderStatus:
+    name: str
+    display_name: str
+    cli_found: bool
+    authenticated: bool
+    config_path: str
+    install_hint: str
+
+    @property
+    def ready(self) -> bool:
+        return self.cli_found and self.authenticated
+
+    @property
+    def badge(self) -> str:
+        return f"[{self.name}: OK]" if self.ready else f"[{self.name}: SETUP]"
+
+
+def _install_hint(provider_name: str) -> str:
+    if provider_name == "modal":
+        return "pip install modal"
+    if provider_name == "colab":
+        return "uv tool install google-colab-cli"
+    return ""
+
+
+def get_provider_status(provider_name: str) -> ProviderStatus:
+    provider = PROVIDERS[provider_name]
+    cli_bin = "modal" if provider_name == "modal" else "colab"
+    cli_found = shutil.which(cli_bin) is not None
+    authenticated = False
+    if cli_found:
+        if provider_name == "modal":
+            token_json = os.path.expanduser("~/.modal/token.json")
+            token_toml = os.path.expanduser("~/.modal.toml")
+            authenticated = (
+                os.path.exists(token_json)
+                or os.path.exists(token_toml)
+                or bool(os.environ.get("MODAL_TOKEN_ID"))
+            )
+        else:
+            # google-colab-cli manages OAuth2/ADC on first call
+            authenticated = True
+    return ProviderStatus(
+        name=provider_name,
+        display_name=provider.info.display_name,
+        cli_found=cli_found,
+        authenticated=authenticated,
+        config_path=str(get_provider_config_path(provider_name)),
+        install_hint=_install_hint(provider_name),
+    )
+
+
+def get_all_provider_statuses() -> list[ProviderStatus]:
+    return [get_provider_status(name) for name in PROVIDERS]
+
+
+def get_active_provider_name() -> str:
+    saved = load_default_provider()
+    if saved in PROVIDERS:
+        return saved
+    for status in get_all_provider_statuses():
+        if status.ready:
+            return status.name
+    return next(iter(PROVIDERS))
+
+
+def get_presets() -> list[dict[str, Any]]:
+    cfg = load_config()
+    presets = cfg.get("presets")
+    if isinstance(presets, list) and presets:
+        return [p for p in presets if isinstance(p, dict) and p.get("model_id")]
+    return [
+        {
+            "model_id": DEFAULT_PRESET_MODEL,
+            "gpu": DEFAULT_PRESET_GPU,
+            "timeout": DEFAULT_PRESET_TIMEOUT,
+            "cache": DEFAULT_PRESET_CACHE,
+        }
+    ]
+
+
+def save_preset(preset: dict[str, Any]) -> None:
+    cfg = load_config()
+    presets = list(get_presets())
+    presets.append(preset)
+    cfg["presets"] = presets
+    save_config(cfg)
+
+
+def get_hf_token() -> str:
+    return (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or str(load_config().get("hf_token", ""))
+    )
+
+
+def save_global_settings(default_provider: str, hf_token: str = "") -> None:
+    if default_provider in PROVIDERS:
+        save_default_provider(default_provider)
+    cfg = load_config()
+    if hf_token:
+        cfg["hf_token"] = hf_token
+    save_config(cfg)
+
+
+def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str = "4h") -> str:
+    info = PROVIDERS[provider_name].info
+    tier = info.gpu_tiers.get(gpu_tier, {})
+    hours = 4.0
+    raw = timeout_label.strip().lower()
+    try:
+        if raw.endswith("d"):
+            hours = int(raw[:-1]) * 24.0
+        elif raw.endswith("h"):
+            hours = float(raw[:-1])
+        elif raw.endswith("m"):
+            hours = int(raw[:-1]) / 60.0
+    except ValueError:
+        hours = 4.0
+
+    if info.cost_unit == "cu":
+        rate = float(tier.get("cu_per_hour", 0.0))
+        return f"~{rate:.1f} CU/h (~{rate * hours:.1f} CU est.)"
+    rate = float(tier.get("cost_per_hour", 0.0))
+    return f"${rate:.2f}/h (${rate * hours:.2f} max)"
+
+
+__all__ = [
+    "ProviderStatus",
+    "estimate_preset_cost",
+    "get_active_provider_name",
+    "get_all_provider_statuses",
+    "get_config_path",
+    "get_hf_token",
+    "get_presets",
+    "get_provider_status",
+    "load_provider_config",
+    "save_global_settings",
+    "save_preset",
+    "save_provider_config",
+]

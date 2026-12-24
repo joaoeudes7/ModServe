@@ -1350,6 +1350,15 @@ def cmd_usage(args: argparse.Namespace) -> None:
     provider.usage()
 
 
+def cmd_ui(args: argparse.Namespace) -> None:
+    del args
+    from src.tui import launch_tui
+
+    code = launch_tui()
+    if code != 0:
+        sys.exit(code)
+
+
 def cmd_auth(args: argparse.Namespace) -> None:
     provider = _resolve_provider(args)
     if provider.info.name == "modal":
@@ -1657,6 +1666,8 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     usage_parser = sub.add_parser("usage", help="Show provider quota/compute-unit usage")
     _add_provider_arg(usage_parser)
     usage_parser.set_defaults(func=cmd_usage)
+
+    sub.add_parser("ui", help="Launch interactive TUI (requires `textual`)").set_defaults(func=cmd_ui)
 
     auth_parser = sub.add_parser("auth", help="Authenticate with the selected provider")
     _add_provider_arg(auth_parser)

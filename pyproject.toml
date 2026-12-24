@@ -17,6 +17,7 @@ modserve = "src.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+tui = ["textual>=0.70"]
 
 [build-system]
 requires = ["setuptools>=68"]

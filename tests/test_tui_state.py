@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import json
+
+from src.tui import state
+
+
+class TestTuiState:
+    def test_default_presets_returned_when_empty(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+        presets = state.get_presets()
+        assert len(presets) == 1
+        assert presets[0]["model_id"] == state.DEFAULT_PRESET_MODEL
+        assert presets[0]["gpu"] == "T4"
+
+    def test_save_preset_appends(self, monkeypatch, tmp_path):
+        cfg_path = tmp_path / "config.json"
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(cfg_path))
+        state.save_preset({"model_id": "org/custom", "gpu": "L4", "timeout": "2h", "cache": "turbo4"})
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert len(data["presets"]) == 2
+        assert data["presets"][-1]["model_id"] == "org/custom"
+
+    def test_save_global_settings_persists_provider_and_hf_token(self, monkeypatch, tmp_path):
+        cfg_path = tmp_path / "config.json"
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(cfg_path))
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+        state.save_global_settings("colab", hf_token="hf_abc123")
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert data["provider"] == "colab"
+        assert data["hf_token"] == "hf_abc123"
+        assert state.get_hf_token() == "hf_abc123"
+
+    def test_estimate_preset_cost_modal_and_colab(self):
+        modal_est = state.estimate_preset_cost("modal", "T4", "4h")
+        colab_est = state.estimate_preset_cost("colab", "T4", "4h")
+        assert "$0.59/h" in modal_est
+        assert "$2.36 max" in modal_est
+        assert "CU/h" in colab_est
+        assert "6.4 CU est." in colab_est
+
+    def test_provider_status_missing_cli_shows_setup_badge(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+        monkeypatch.setattr("shutil.which", lambda _name: None)
+        status = state.get_provider_status("colab")
+        assert status.ready is False
+        assert status.badge == "[colab: SETUP]"
+        assert "google-colab-cli" in status.install_hint
