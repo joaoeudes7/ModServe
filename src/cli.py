@@ -142,7 +142,7 @@ class SessionConfig:
         return 0 if self.gpu_tier == "CPU" else 999
 
     def to_session_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "model_id": self.model_id,
             "hf_token": self.hf_token,
             "api_key": self.api_key,
@@ -165,6 +165,11 @@ class SessionConfig:
             "sift": self.sift,
             "cancelled": False,
         }
+        # Engine selection is only recorded when set, so default sessions keep the legacy shape.
+        for key, env in (("engine", "MODSERVE_ENGINE"), ("engine_cmd", "MODSERVE_ENGINE_CMD"), ("engine_health", "MODSERVE_ENGINE_HEALTH")):
+            if os.environ.get(env):
+                payload[key] = os.environ[env]
+        return payload
 
 
 @dataclass
@@ -461,7 +466,8 @@ _ALLOWED_ENV_VARS = frozenset({
     "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR",
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV",
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
-    "MODERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT",
+    "MODERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT", "MODSERVE_IMAGE",
+    "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD", "MODSERVE_ENGINE_HEALTH",
 })
 
 
@@ -940,14 +946,15 @@ def error_context(lines: list[str], err_line: str, context_lines: int = _ERROR_C
 
 
 def extract_dashboard_metrics(lines: list[str], previous: DashboardState) -> None:
-    for line in reversed(lines[-LOG_PARSE_WINDOW:]):
-        cache_match = re.search(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%", line)
-        if cache_match:
-            previous.gpu_cache = cache_match.group(1)
+    from src.engines import get_engine
 
-        throughput_match = re.search(r"Avg\s*(?:request|prompt)\s*throughput:\s*([\d.]+)\s*tok/s", line)
-        if throughput_match:
-            previous.throughput = throughput_match.group(1)
+    engine = get_engine()
+    for line in reversed(lines[-LOG_PARSE_WINDOW:]):
+        metrics = engine.parse_metrics(line)
+        if "gpu_cache" in metrics:
+            previous.gpu_cache = metrics["gpu_cache"]
+        if "throughput" in metrics:
+            previous.throughput = metrics["throughput"]
 
         download_match = re.search(r"^\s*(\d+)%\|", line)
         if download_match and previous.download_pct == "?":
@@ -1638,6 +1645,43 @@ def _add_provider_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _apply_engine(args: argparse.Namespace) -> None:
+    """Precedence: --engine/--engine-cmd > env > config (`engine`, `engine_cmd`, `engine_health`)."""
+    from src.engines import ENGINES
+    from src.providers import load_config
+
+    cfg = load_config()
+    name = getattr(args, "engine", "") or os.environ.get("MODSERVE_ENGINE") or cfg.get("engine", "")
+    if name and name not in ENGINES:
+        print(f"  Unknown engine '{name}'. Available: {', '.join(ENGINES)}", file=sys.stderr)
+        sys.exit(2)
+    if name:
+        os.environ["MODSERVE_ENGINE"] = name
+    cmd = getattr(args, "engine_cmd", "") or os.environ.get("MODSERVE_ENGINE_CMD") or cfg.get("engine_cmd", "")
+    if cmd:
+        os.environ["MODSERVE_ENGINE_CMD"] = cmd
+    health = os.environ.get("MODSERVE_ENGINE_HEALTH") or cfg.get("engine_health", "")
+    if health:
+        os.environ["MODSERVE_ENGINE_HEALTH"] = health
+
+
+def _apply_docker_image(cli_image: str) -> None:
+    """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, get_docker_image
+
+    if cli_image:
+        os.environ["MODSERVE_IMAGE"] = cli_image
+    elif not os.environ.get("MODSERVE_IMAGE"):
+        configured = get_docker_image()
+        if configured != DEFAULT_DOCKER_IMAGE:
+            os.environ["MODSERVE_IMAGE"] = configured
+
+
+_ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"
+_ENGINE_CMD_HELP = "Custom engine start command template; placeholders: {model} {port} {ctx_size} {api_key}"
+_IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; non-turbo images need --cache-type-k q8_0)"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
@@ -1679,6 +1723,9 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     deploy_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
     deploy_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
+    deploy_parser.add_argument("--image", default="", help=_IMAGE_HELP)
+    deploy_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
+    deploy_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
     deploy_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
     deploy_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
     deploy_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
@@ -1705,6 +1752,9 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     run_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
     run_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
+    run_parser.add_argument("--image", default="", help=_IMAGE_HELP)
+    run_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
+    run_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
     run_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
     run_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
     run_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
@@ -1748,6 +1798,8 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     extend_parser.set_defaults(func=cmd_extend)
 
     args = parser.parse_args()
+    _apply_engine(args)
+    _apply_docker_image(getattr(args, "image", ""))
     args.func(args)
 
 

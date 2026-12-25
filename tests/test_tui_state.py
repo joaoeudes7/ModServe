@@ -18,11 +18,11 @@ class TestTuiState:
         monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(cfg_path))
         state.save_preset({"model_id": "org/custom", "gpu": "L4", "timeout": "2h", "cache": "turbo4"})
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert len(data["presets"]) == 2
-        assert data["presets"][-1]["model_id"] == "org/custom"
+        assert len(data["presets"]) == 1
+        assert data["presets"][0]["model_id"] == "org/custom"
         assert state.remove_preset("org/custom") is True
         assert state.remove_preset("org/custom") is False
-        assert len(state.get_presets()) == 1
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["presets"] == []
 
     def test_save_global_settings_persists_provider_and_hf_token(self, monkeypatch, tmp_path):
         cfg_path = tmp_path / "config.json"
@@ -111,9 +111,14 @@ class TestTuiState:
         assert state.gpu_for_params_b(56.0) == "A100-80GB"
 
     def test_fetch_trending_gguf_presets_filters_over_60b(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+
         class FakeModel:
-            def __init__(self, mid: str):
+            def __init__(self, mid: str, last_modified=None):
                 self.id = mid
+                self.last_modified = last_modified
 
         class FakeApi:
             def __init__(self, token=None):
@@ -125,11 +130,12 @@ class TestTuiState:
                 assert limit is not None
                 del search
                 return [
-                    FakeModel("org/big-70B-GGUF"),
-                    FakeModel("org/small-4B-GGUF"),
-                    FakeModel("org/unknown-GGUF"),
-                    FakeModel("org/mid-32B-GGUF"),
-                    FakeModel("org/small-4B-GGUF"),
+                    FakeModel("org/big-70B-GGUF", now),
+                    FakeModel("org/stale-8B-GGUF", now - timedelta(days=90)),
+                    FakeModel("org/small-4B-GGUF", now - timedelta(days=10)),
+                    FakeModel("org/unknown-GGUF", now),
+                    FakeModel("org/mid-32B-GGUF", now - timedelta(days=30)),
+                    FakeModel("org/small-4B-GGUF", now - timedelta(days=10)),
                 ]
 
         import huggingface_hub
@@ -165,6 +171,9 @@ class TestTuiAppMount:
                 await pilot.press("p")
                 await pilot.pause()
                 assert app.active_provider != initial
+                await pilot.press("shift+tab")
+                await pilot.pause()
+                assert app.active_provider == initial
                 await pilot.press("s")
                 await pilot.pause()
                 assert isinstance(app.screen, SettingsScreen)
@@ -177,3 +186,23 @@ class TestTuiAppMount:
                 await pilot.pause()
 
         asyncio.run(_run())
+
+
+def test_parse_colab_balance() -> None:
+    from src.tui.state import parse_colab_balance
+
+    out = "[colab] x\n\nCurrent balance: 391.78 compute units\nUsage rate: 0.00/hr"
+    assert parse_colab_balance(out) == "391.78 CU"
+    assert parse_colab_balance("nothing") == ""
+
+
+def test_docker_image_config_roundtrip(tmp_path, monkeypatch) -> None:
+    from src.providers import DEFAULT_DOCKER_IMAGE, get_docker_image
+    from src.tui.state import save_global_settings
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    assert get_docker_image() == DEFAULT_DOCKER_IMAGE
+    save_global_settings("modal", docker_image="me/llama:custom")
+    assert get_docker_image() == "me/llama:custom"
+    save_global_settings("modal", docker_image=DEFAULT_DOCKER_IMAGE)
+    assert get_docker_image() == DEFAULT_DOCKER_IMAGE

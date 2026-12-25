@@ -229,7 +229,7 @@ When a user has only `modal` authenticated and `colab` is missing CLI/credential
 
 ## 6. AI-Agent CLI UX Principles
 
-The TUI follows the same ergonomics as modern AI coding agent CLIs (clean, fast, keyboard-first, minimal chrome):
+Reference: **OpenCode CLI** (`opencode`) — clean, fast, keyboard-first, minimal chrome, muted borders with subtle accent focus, full-height workspace, and docked bottom command bar:
 
 - **Instant startup & zero wizard friction**: opens straight into the Launcher with the last/default preset ready — no mandatory onboarding screens unless zero providers are configured.
 - **Persistent compact header + footer**: one-line status bar (active provider, auth badges, GPU/cost estimate) and one-line keybinding hints; no heavy nested borders.

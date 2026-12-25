@@ -10,6 +10,14 @@ DEFAULT_CONFIG_PATH = pathlib.Path.home() / ".config" / "modserve" / "config.jso
 PROVIDER_ENV_VAR = "MODSERVE_PROVIDER"
 
 
+DEFAULT_DOCKER_IMAGE = "vito974/llama-cpp-turboquant:server-cuda12"
+# (label, image). Non-turbo images only support standard KV types (f16, q8_0, q4_0...).
+DOCKER_IMAGE_PRESETS: list[tuple[str, str]] = [
+    ("TurboQuant CUDA 12 (default, turbo KV)", DEFAULT_DOCKER_IMAGE),
+    ("llama.cpp upstream CUDA (q8_0/f16 KV)", "ghcr.io/ggml-org/llama.cpp:server-cuda"),
+]
+
+
 @dataclass(frozen=True)
 class ProviderInfo:
     name: str
@@ -44,6 +52,12 @@ def get_config_path() -> pathlib.Path:
     if override:
         return pathlib.Path(override)
     return DEFAULT_CONFIG_PATH
+
+
+def get_docker_image() -> str:
+    """Reference llama.cpp server image (config `docker_image`, else the default)."""
+    value = load_config().get("docker_image")
+    return value.strip() if isinstance(value, str) and value.strip() else DEFAULT_DOCKER_IMAGE
 
 
 def load_config() -> dict[str, Any]:

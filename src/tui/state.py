@@ -3,10 +3,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from src.engines import DEFAULT_ENGINE, Engine, get_engine
 from src.providers import (
+    DEFAULT_DOCKER_IMAGE,
     PROVIDERS,
     get_config_path,
     get_provider_config_path,
@@ -108,8 +112,11 @@ def get_presets() -> list[dict[str, Any]]:
 
 def save_preset(preset: dict[str, Any]) -> None:
     cfg = load_config()
-    presets = list(get_presets())
-    presets.append(preset)
+    raw = cfg.get("presets")
+    presets = [p for p in raw if isinstance(p, dict) and p.get("model_id")] if isinstance(raw, list) else []
+    mid = str(preset.get("model_id", ""))
+    if not any(str(p.get("model_id", "")) == mid for p in presets):
+        presets.append(preset)
     cfg["presets"] = presets
     save_config(cfg)
 
@@ -117,7 +124,8 @@ def save_preset(preset: dict[str, Any]) -> None:
 def remove_preset(model_id: str) -> bool:
     """Remove a model from saved favorites. Returns True if removed."""
     cfg = load_config()
-    presets = list(get_presets())
+    raw = cfg.get("presets")
+    presets = [p for p in raw if isinstance(p, dict) and p.get("model_id")] if isinstance(raw, list) else []
     remaining = [p for p in presets if str(p.get("model_id", "")) != model_id]
     if len(remaining) == len(presets):
         return False
@@ -134,7 +142,76 @@ def get_hf_token() -> str:
     )
 
 
-def save_global_settings(default_provider: str, hf_token: str = "") -> None:
+def get_max_params_b() -> float:
+    raw = load_config().get("max_params_b", 60.0)
+    try:
+        val = float(raw)
+        return val if val > 0 else 60.0
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _get_int_setting(key: str, default: int, minimum: int = 1) -> int:
+    try:
+        val = int(load_config().get(key, default))
+        return val if val >= minimum else default
+    except (TypeError, ValueError):
+        return default
+
+
+def get_page_size() -> int:
+    """How many trending models each fetch / 'Load more' adds."""
+    return _get_int_setting("trending_page_size", 5)
+
+
+def get_max_age_days() -> int:
+    """Only models updated within this many days are listed."""
+    return _get_int_setting("trending_max_age_days", 60)
+
+
+def save_fetch_settings(
+    max_params_b: float | None = None,
+    page_size: int | None = None,
+    max_age_days: int | None = None,
+) -> None:
+    cfg = load_config()
+    if max_params_b is not None and max_params_b > 0:
+        cfg["max_params_b"] = max_params_b
+    if page_size is not None and page_size > 0:
+        cfg["trending_page_size"] = page_size
+    if max_age_days is not None and max_age_days > 0:
+        cfg["trending_max_age_days"] = max_age_days
+    save_config(cfg)
+
+
+def _set_or_pop(cfg: dict[str, Any], key: str, value: str) -> None:
+    if value:
+        cfg[key] = value
+    else:
+        cfg.pop(key, None)
+
+
+def get_active_engine() -> Engine:
+    """The engine selected in the config (llama.cpp unless changed in Settings)."""
+    cfg = load_config()
+    return get_engine(
+        str(cfg.get("engine", "")) or DEFAULT_ENGINE,
+        cmd=str(cfg.get("engine_cmd", "")),
+        health_path=str(cfg.get("engine_health", "")),
+    )
+
+
+def save_global_settings(
+    default_provider: str,
+    hf_token: str = "",
+    max_params_b: float | None = None,
+    page_size: int | None = None,
+    max_age_days: int | None = None,
+    docker_image: str | None = None,
+    engine: str | None = None,
+    engine_cmd: str | None = None,
+    engine_health: str | None = None,
+) -> None:
     if default_provider in PROVIDERS:
         save_default_provider(default_provider)
     cfg = load_config()
@@ -142,6 +219,25 @@ def save_global_settings(default_provider: str, hf_token: str = "") -> None:
         cfg["hf_token"] = hf_token
     else:
         cfg.pop("hf_token", None)
+    if max_params_b is not None and max_params_b > 0:
+        cfg["max_params_b"] = max_params_b
+    if page_size is not None and page_size > 0:
+        cfg["trending_page_size"] = page_size
+    if max_age_days is not None and max_age_days > 0:
+        cfg["trending_max_age_days"] = max_age_days
+    if docker_image is not None:
+        effective_engine = engine if engine is not None else str(cfg.get("engine", ""))
+        is_default = docker_image.strip() == DEFAULT_DOCKER_IMAGE and effective_engine in ("", DEFAULT_ENGINE)
+        if docker_image.strip() and not is_default:
+            cfg["docker_image"] = docker_image.strip()
+        else:
+            cfg.pop("docker_image", None)
+    if engine is not None:
+        _set_or_pop(cfg, "engine", engine.strip() if engine.strip() != DEFAULT_ENGINE else "")
+    if engine_cmd is not None:
+        _set_or_pop(cfg, "engine_cmd", engine_cmd.strip())
+    if engine_health is not None:
+        _set_or_pop(cfg, "engine_health", engine_health.strip())
     save_config(cfg)
 
 
@@ -200,6 +296,7 @@ def build_run_argv(
     ctx_size: str = "220k",
     api_key: str = "",
     hf_token: str = "",
+    with_cache: bool = True,
 ) -> list[str]:
     model_spec = f"{model_id}:{gguf_filename}" if gguf_filename else model_id
     cmd = [
@@ -215,12 +312,10 @@ def build_run_argv(
         timeout,
         "--ctx-size",
         ctx_size,
-        "--cache-type-k",
-        cache,
-        "--cache-type-v",
-        cache,
         "--yes",
     ]
+    if with_cache:
+        cmd += ["--cache-type-k", cache, "--cache-type-v", cache]
     if api_key:
         cmd += ["--api-key", api_key]
     if hf_token:
@@ -257,29 +352,41 @@ def fetch_trending_gguf_presets(
     max_params_b: float = 60.0,
     limit: int = 5,
     search: str = "",
+    max_age_days: int = 60,
+    model_format: str = "gguf",
 ) -> list[dict[str, Any]]:
-    """Fetch trending Hugging Face GGUF models up to `max_params_b` billions of params."""
+    """Fetch trending Hugging Face models (of `model_format`, or any text-generation model if empty) up to `max_params_b` B updated within `max_age_days`."""
     try:
         from huggingface_hub import HfApi
 
         api = HfApi(token=get_hf_token() or None)
         kwargs: dict[str, Any] = {
-            "filter": "gguf",
             "sort": "trending_score",
-            "limit": max(limit * 6, 30),
+            "limit": max(limit * 8, 50),
         }
+        if model_format:
+            kwargs["filter"] = model_format
+        else:
+            kwargs["pipeline_tag"] = "text-generation"
         if search.strip():
             kwargs["search"] = search.strip()
         models = api.list_models(**kwargs)
     except Exception:
         return []
 
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days) if max_age_days > 0 else None
     presets: list[dict[str, Any]] = []
     seen: set[str] = set()
     for m in models:
         model_id = getattr(m, "id", "") or ""
         if not model_id or model_id in seen:
             continue
+        ts = getattr(m, "last_modified", None) or getattr(m, "created_at", None)
+        if cutoff is not None and isinstance(ts, datetime):
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts < cutoff:
+                continue
         params_b = parse_params_b(model_id)
         if params_b is None or params_b > max_params_b:
             continue
@@ -305,6 +412,7 @@ __all__ = [
     "get_all_provider_statuses",
     "get_config_path",
     "get_hf_token",
+    "get_max_params_b",
     "get_presets",
     "get_provider_status",
     "gpu_for_params_b",
@@ -317,3 +425,44 @@ __all__ = [
     "save_preset",
     "save_provider_config",
 ]
+
+
+_BALANCE_RE = re.compile(r"Current balance:\s*([\d.,]+)\s*compute units", re.IGNORECASE)
+
+
+def parse_colab_balance(output: str) -> str:
+    """Extract e.g. '391.78 CU' from `colab usage` output ('' if not found)."""
+    match = _BALANCE_RE.search(output)
+    return f"{match.group(1)} CU" if match else ""
+
+
+def _fetch_modal_spend() -> str:
+    """Month-to-date spend via Modal's official billing API (uses the CLI's own token)."""
+    try:
+        from modal.billing import workspace_billing_report
+
+        now = datetime.now(timezone.utc)
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        items = workspace_billing_report(start=start, end=now, resolution="d")
+        return f"${sum(float(i['cost']) for i in items):.2f} this month"
+    except Exception:
+        return ""
+
+
+def fetch_provider_balance(name: str) -> dict[str, str]:
+    """Best-effort money info for a provider: {'spent': ..., 'balance': ...}.
+
+    A key is present only when the provider lets us query it (otherwise hidden):
+    Modal -> spent only (no wallet API); Colab -> balance only (no spend history).
+    """
+    if name == "modal":
+        spent = _fetch_modal_spend()
+        return {"spent": spent} if spent else {}
+    if name == "colab":
+        try:
+            result = subprocess.run(["colab", "usage"], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        bal = parse_colab_balance((result.stdout or "") + (result.stderr or ""))
+        return {"balance": bal} if bal else {}
+    return {}

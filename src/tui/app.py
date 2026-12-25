@@ -2,34 +2,43 @@ from __future__ import annotations
 
 import re
 import subprocess
+import webbrowser
 import sys
 import threading
+import time
 from typing import Any
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
-from textual.screen import Screen
-from textual.suggester import SuggestFromList
-from textual.widgets import Footer, Header, Input, Log, OptionList, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.widgets import Footer, Input, Log, OptionList, Select, Static, TabbedContent, TabPane
 from textual.widgets.option_list import Option
 
-from src.providers import PROVIDERS
+from src.engines import ENGINES
+from src.providers import DEFAULT_DOCKER_IMAGE, PROVIDERS, get_docker_image
 
 from .state import (
     build_run_argv,
     estimate_preset_cost,
+    fetch_provider_balance,
     fetch_trending_gguf_presets,
     get_active_provider_name,
+    get_active_engine,
     get_all_provider_statuses,
     get_config_path,
     get_hf_token,
+    get_max_age_days,
+    get_max_params_b,
+    get_page_size,
     get_presets,
     get_provider_status,
+    load_config,
     load_provider_config,
     parse_slash_command,
     redact_argv,
     remove_preset,
+    save_fetch_settings,
     save_global_settings,
     save_preset,
     save_provider_config,
@@ -38,6 +47,14 @@ from .state import (
 _URL_RE = re.compile(
     r"https://(?:[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(?:-dev)?\.(?:[A-Za-z-]+\.)?modal\.(?:direct|run)|[A-Za-z0-9-]+\.trycloudflare\.com)"
 )
+
+
+_CUSTOM_IMAGE = "__custom__"
+
+
+def _bar(crumb: str) -> Static:
+    """Single breadcrumb bar shared by every screen (replaces Header + title rows)."""
+    return Static(f"[bold #3fa36a]◆ modserve[/]  [dim]›[/]  {crumb}", classes="topbar")
 
 
 class SettingsScreen(Screen[None]):
@@ -51,48 +68,179 @@ class SettingsScreen(Screen[None]):
     def __init__(self, active_provider: str) -> None:
         super().__init__()
         self.active_provider = active_provider
+        self._engine = get_active_engine()
+        self._image = get_docker_image()
+        self._image_choice = self._choice_for(self._engine, self._image)
+
+    @staticmethod
+    def _choice_for(engine: Any, image: str) -> str:
+        return image if image in {i for _, i in engine.image_presets} else _CUSTOM_IMAGE
+
+    @staticmethod
+    def _image_options(engine: Any) -> list[tuple[str, str]]:
+        return [(label, image) for label, image in engine.image_presets] + [("Custom…", _CUSTOM_IMAGE)]
 
     def compose(self) -> ComposeResult:
         modal_cfg = load_provider_config("modal")
         colab_cfg = load_provider_config("colab")
-        yield Header(show_clock=False)
-        yield Vertical(
-            Static("[bold]SETTINGS & PROVIDERS[/]   [dim]Ctrl+S save  |  Esc back[/]"),
-            Static(f"\n[bold]GLOBAL[/] ({get_config_path()})"),
+        modal_badge = get_provider_status("modal").badge.replace("[", r"\[")
+        colab_badge = get_provider_status("colab").badge.replace("[", r"\[")
+        yield _bar("[bold]Settings[/]")
+        yield VerticalScroll(
+            Static(f"[bold]GLOBAL[/]  [dim]{get_config_path()}[/]", classes="section-title"),
+            Static("Default provider (modal | colab)", classes="field-label"),
             Input(value=self.active_provider, placeholder="modal | colab", id="default-provider"),
-            Input(value=get_hf_token(), placeholder="HF token (hf_...)", password=True, id="hf-token"),
-            Static(f"\n[bold]MODAL[/] ({get_provider_status('modal').badge})"),
-            Input(value=str(modal_cfg.get("api_key", "")), placeholder="Modal server API key", password=True, id="modal-key"),
+            Static("Hugging Face token (optional, gated models)", classes="field-label"),
+            Input(value=get_hf_token(), placeholder="hf_...", password=True, id="hf-token"),
+            Static("Max model size for HF trending/search (B params)", classes="field-label"),
+            Input(value=f"{get_max_params_b():g}", placeholder="e.g. 14, 32, 60, 120", id="max-params-b"),
+            Static("Trending: models per fetch / max age (days)", classes="field-label"),
             Horizontal(
-                Input(value=str(modal_cfg.get("default_gpu", "T4")), placeholder="GPU", id="modal-gpu"),
-                Input(value=str(modal_cfg.get("default_timeout", "4h")), placeholder="Timeout", id="modal-timeout"),
+                Input(value=str(get_page_size()), placeholder="e.g. 5, 10", id="page-size"),
+                Input(value=str(get_max_age_days()), placeholder="e.g. 30, 60, 180", id="max-age"),
+                classes="row-2",
             ),
-            Static(f"\n[bold]COLAB[/] ({get_provider_status('colab').badge})"),
-            Input(value=str(colab_cfg.get("api_key", "")), placeholder="Colab server API key", password=True, id="colab-key"),
+            Static("Inference engine", classes="field-label"),
+            Select(
+                [(e.label, name) for name, e in ENGINES.items()],
+                value=self._engine.name,
+                allow_blank=False,
+                id="engine-select",
+            ),
+            Static(
+                "[dim]Start command — placeholders: {model} {port} {ctx_size} {api_key}; "
+                "server must listen on {port} (0.0.0.0)[/]",
+                id="engine-hint",
+            ),
+            Input(
+                value=getattr(self._engine, "cmd", ""),
+                placeholder="start cmd, e.g. vllm serve {model} --port {port}",
+                id="engine-cmd",
+            ),
+            Input(
+                value=self._engine.health_path if self._engine.name == "custom" else "",
+                placeholder="health path (default /health)",
+                id="engine-health",
+            ),
+            Static("Docker image", classes="field-label"),
+            Select(
+                self._image_options(self._engine),
+                value=self._image_choice,
+                allow_blank=False,
+                id="docker-select",
+            ),
+            Input(
+                value=self._image
+                if self._image_choice == _CUSTOM_IMAGE and self._image != DEFAULT_DOCKER_IMAGE
+                else "",
+                placeholder="custom image, e.g. myrepo/llama:server-cuda12",
+                id="docker-custom",
+            ),
+            Static(f"[bold]MODAL[/]  {modal_badge}", classes="section-title"),
+            Static("Default GPU / Timeout", classes="field-label"),
             Horizontal(
-                Input(value=str(colab_cfg.get("default_gpu", "T4")), placeholder="GPU", id="colab-gpu"),
-                Input(value=str(colab_cfg.get("default_timeout", "4h")), placeholder="Timeout", id="colab-timeout"),
+                Input(value=str(modal_cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id="modal-gpu"),
+                Input(value=str(modal_cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id="modal-timeout"),
+                classes="row-2",
             ),
+            Static(f"[bold]COLAB[/]  {colab_badge}", classes="section-title"),
+            Static("Default GPU / Timeout", classes="field-label"),
+            Horizontal(
+                Input(value=str(colab_cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id="colab-gpu"),
+                Input(value=str(colab_cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id="colab-timeout"),
+                classes="row-2",
+            ),
+            classes="panel",
         )
         yield Footer()
+
+    def on_mount(self) -> None:
+        self._sync_engine_fields(self._engine.name)
+        self.query_one("#docker-custom", Input).display = self._image_choice == _CUSTOM_IMAGE
+
+    def _sync_engine_fields(self, engine_name: str) -> None:
+        is_custom = engine_name == "custom"
+        self.query_one("#engine-hint", Static).display = is_custom
+        self.query_one("#engine-cmd", Input).display = is_custom
+        self.query_one("#engine-health", Input).display = is_custom
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "engine-select":
+            self._sync_engine_fields(str(event.value))
+            engine = ENGINES[str(event.value)]
+            image_select = self.query_one("#docker-select", Select)
+            image_select.set_options(self._image_options(engine))
+            image_select.value = engine.image_presets[0][1] if engine.image_presets else _CUSTOM_IMAGE
+            return
+        if event.select.id != "docker-select":
+            return
+        custom = self.query_one("#docker-custom", Input)
+        custom.display = event.value == _CUSTOM_IMAGE
+        if custom.display:
+            custom.focus()
 
     def action_save(self) -> None:
         default_provider = self.query_one("#default-provider", Input).value.strip().lower()
         hf_token = self.query_one("#hf-token", Input).value.strip()
+        raw_max = self.query_one("#max-params-b", Input).value.strip().lower().rstrip("b")
+        try:
+            max_params_b = float(raw_max) if raw_max else 60.0
+            if max_params_b <= 0:
+                raise ValueError
+        except ValueError:
+            self.notify("Max model size must be a positive number (e.g. 32 or 60).", severity="error")
+            return
         if default_provider and default_provider not in PROVIDERS:
             self.notify(f"Unknown provider: {default_provider}", severity="error")
             return
-        save_global_settings(default_provider or self.active_provider, hf_token)
+        try:
+            page_size = int(self.query_one("#page-size", Input).value.strip() or 5)
+            max_age = int(self.query_one("#max-age", Input).value.strip() or 60)
+            if page_size < 1 or max_age < 1:
+                raise ValueError
+        except ValueError:
+            self.notify("Models per fetch and max age must be positive integers.", severity="error")
+            return
+        choice = self.query_one("#docker-select", Select).value
+        image = (
+            self.query_one("#docker-custom", Input).value.strip()
+            if choice == _CUSTOM_IMAGE
+            else str(choice)
+        )
+        if not image:
+            self.notify("Docker image is empty.", severity="error")
+            return
+        engine_name = str(self.query_one("#engine-select", Select).value)
+        engine_cmd = self.query_one("#engine-cmd", Input).value.strip() if engine_name == "custom" else ""
+        engine_health = self.query_one("#engine-health", Input).value.strip() if engine_name == "custom" else ""
+        if engine_name == "custom" and image == DEFAULT_DOCKER_IMAGE:
+            self.notify("Custom engine needs its own Docker image.", severity="error")
+            return
+        if engine_name == "custom" and "{model}" not in engine_cmd:
+            self.notify("Custom start command must contain {model} (and listen on {port}).", severity="error")
+            return
+        save_global_settings(
+            default_provider or self.active_provider,
+            hf_token,
+            docker_image=image,
+            engine=engine_name,
+            engine_cmd=engine_cmd,
+            engine_health=engine_health,
+            max_params_b=max_params_b,
+            page_size=page_size,
+            max_age_days=max_age,
+        )
+        self.app._page_size = page_size  # type: ignore[attr-defined]
+        self.app._max_age_days = max_age  # type: ignore[attr-defined]
+        self.app._max_params_b = max_params_b  # type: ignore[attr-defined]
         modal_cfg = load_provider_config("modal")
         modal_cfg.update({
-            "api_key": self.query_one("#modal-key", Input).value.strip(),
             "default_gpu": self.query_one("#modal-gpu", Input).value.strip() or "T4",
             "default_timeout": self.query_one("#modal-timeout", Input).value.strip() or "4h",
         })
         save_provider_config("modal", modal_cfg)
         colab_cfg = load_provider_config("colab")
         colab_cfg.update({
-            "api_key": self.query_one("#colab-key", Input).value.strip(),
             "default_gpu": self.query_one("#colab-gpu", Input).value.strip() or "T4",
             "default_timeout": self.query_one("#colab-timeout", Input).value.strip() or "4h",
         })
@@ -116,22 +264,32 @@ class PickerScreen(Screen[None]):
         self.preset = preset
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
+        yield _bar(f"[bold]Model picker[/]  [dim]·[/]  {self.provider_name}")
         yield Vertical(
-            Static(f"[bold]RUN / MODEL PICKER[/]   provider: [bold]{self.provider_name}[/]"),
-            Input(value=str(self.preset.get("model_id", "")), placeholder="HF model repo", id="model-id"),
-            Input(value=str(self.preset.get("gguf_filename", "")), placeholder="GGUF filename (optional)", id="gguf-file"),
+            Static("Hugging Face model repo", classes="field-label"),
+            Input(value=str(self.preset.get("model_id", "")), placeholder="e.g. Qwen/Qwen3.5-4B-GGUF", id="model-id"),
+            Static("GGUF filename (optional)", classes="field-label", id="gguf-label"),
+            Input(value=str(self.preset.get("gguf_filename", "")), placeholder="auto-selected if empty", id="gguf-file"),
+            Static(
+                "GPU tier / Timeout / KV cache" if get_active_engine().kv_cache_types else "GPU tier / Timeout",
+                classes="field-label",
+            ),
             Horizontal(
                 Input(value=str(self.preset.get("gpu", "T4")), placeholder="GPU tier", id="gpu"),
                 Input(value=str(self.preset.get("timeout", "4h")), placeholder="Timeout", id="timeout"),
                 Input(value=str(self.preset.get("cache", "turbo4")), placeholder="KV cache", id="cache"),
+                classes="row-3",
             ),
             Static("", id="estimate"),
-            Static("[dim]Enter launch  |  Ctrl+P save preset  |  Esc back[/]"),
+            classes="panel",
         )
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#cache", Input).display = bool(get_active_engine().kv_cache_types)
+        uses_gguf = get_active_engine().model_format == "gguf"
+        self.query_one("#gguf-label", Static).display = uses_gguf
+        self.query_one("#gguf-file", Input).display = uses_gguf
         self._update_estimate()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -172,7 +330,8 @@ class PickerScreen(Screen[None]):
         if not cur["model_id"]:
             self.notify("Model repo is required.", severity="error")
             return
-        self.app.push_screen(SessionScreen(self.provider_name, cur))
+        self.app.pop_screen()
+        self.app._launch_in_tab(self.provider_name, cur)  # type: ignore[attr-defined]
 
 
 class CommandOutputScreen(Screen[None]):
@@ -186,11 +345,8 @@ class CommandOutputScreen(Screen[None]):
         self._argv = argv
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
-        yield Vertical(
-            Static(f"[bold]{self._title}[/]   [dim]Esc back[/]"),
-            Log(id="cmd-log", highlight=False),
-        )
+        yield _bar(f"[bold]{self._title}[/]")
+        yield Vertical(Log(id="cmd-log", highlight=False))
         yield Footer()
 
     def on_mount(self) -> None:
@@ -217,32 +373,294 @@ class CommandOutputScreen(Screen[None]):
             log.write_line(line)
 
 
-class SessionScreen(Screen[None]):
-    """Live session output viewer streaming the CLI subprocess."""
+_LOGIN_CMDS = {
+    "modal": ["modal", "token", "new"],  # SDK browser login
+    "colab": ["colab", "usage"],  # triggers Google OAuth on first call
+}
+_ANY_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+
+class LoginScreen(Screen[None]):
+    """SDK/OAuth login: runs the provider CLI login, surfaces the auth link."""
 
     BINDINGS = [
-        Binding("escape", "stop_and_back", "Stop & Back"),
-        Binding("x", "stop_session", "Stop"),
+        Binding("escape", "back", "Back"),
+        Binding("l", "login", "(Re)login"),
+        Binding("o", "open_url", "Open link"),
+        Binding("k", "api_key", "Server key"),
     ]
 
-    def __init__(self, provider_name: str, preset: dict[str, Any]) -> None:
+    def __init__(self, provider_name: str) -> None:
+        super().__init__()
+        self.provider_name = provider_name
+        self._url = ""
+        self._proc: subprocess.Popen[str] | None = None
+
+    def compose(self) -> ComposeResult:
+        yield _bar(f"[bold]Connect[/]  [dim]›[/]  {self.provider_name}")
+        yield Vertical(
+            Static("", id="login-status"),
+            Static("", id="login-url"),
+            Log(id="login-log", highlight=False),
+            classes="panel",
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._refresh_status()
+        if not get_provider_status(self.provider_name).ready:
+            self.action_login()
+
+    def _refresh_status(self, note: str = "") -> None:
+        st = get_provider_status(self.provider_name)
+        if st.ready:
+            head = f"[#3fa36a]● connected[/]  via {self.provider_name} SDK login"
+        elif not st.cli_found:
+            head = f"[#d4574c]✗ CLI missing[/]  install: {st.install_hint}"
+        else:
+            head = "[#d4a72c]○ login required[/]  — a browser link will appear below"
+        keys = "[dim]l re-login · o open link · k server API key (optional) · Esc back[/]"
+        self.query_one("#login-status", Static).update(f"{head}  {note}\n  {keys}")
+
+    def action_login(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        if not get_provider_status(self.provider_name).cli_found:
+            self.notify("CLI not installed.", severity="error")
+            return
+        argv = _LOGIN_CMDS[self.provider_name]
+        self.query_one("#login-log", Log).write_line(f"$ {' '.join(argv)}")
+        self.query_one("#login-url", Static).update("  [#d4a72c]⠋ waiting for login link…[/]")
+        threading.Thread(target=self._run, args=(argv,), daemon=True).start()
+
+    def _run(self, argv: list[str]) -> None:
+        try:
+            self._proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+            )
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self.app.call_from_thread(self._line, line.rstrip("\n"))
+            rc = self._proc.wait()
+        except Exception as exc:
+            self.app.call_from_thread(self._line, f"[error: {exc}]")
+            rc = -1
+        self.app.call_from_thread(self._done, rc)
+
+    def _line(self, line: str) -> None:
+        self.query_one("#login-log", Log).write_line(line)
+        m = _ANY_URL_RE.search(line)
+        if m and not self._url and "update" not in line.lower():
+            self._url = m.group(0).rstrip(".,)")
+            self.query_one("#login-url", Static).update(
+                f"  [bold]Open this link to sign in:[/]\n  [underline #3fa36a]{self._url}[/]  [dim](press o)[/]"
+            )
+
+    def _done(self, rc: int) -> None:
+        self._url = ""
+        if rc == 0:
+            self.query_one("#login-url", Static).update("  [#3fa36a]✓ login complete[/]")
+            self.app.refresh_balances()  # type: ignore[attr-defined]
+            self.app._render_view()  # type: ignore[attr-defined]
+        else:
+            self.query_one("#login-url", Static).update(f"  [#d4574c]✗ login failed (exit {rc})[/]  [dim]press l to retry[/]")
+        self._refresh_status()
+
+    def action_open_url(self) -> None:
+        if self._url:
+            webbrowser.open(self._url)
+        else:
+            self.notify("No login link yet.", severity="warning")
+
+    def action_api_key(self) -> None:
+        self.app.push_screen(ApiKeyScreen(self.provider_name))
+
+    def action_back(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+        self.app.pop_screen()
+
+
+class ApiKeyScreen(Screen[None]):
+    """Enter the API key for one provider (opencode-style connect step 2)."""
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+
+    def __init__(self, provider_name: str) -> None:
+        super().__init__()
+        self.provider_name = provider_name
+
+    def compose(self) -> ComposeResult:
+        st = get_provider_status(self.provider_name)
+        cfg = load_provider_config(self.provider_name)
+        hint = "" if st.ready else rf"\n  [#d4a72c]○ not ready:[/] {st.install_hint}\n"
+        has_key = "[#3fa36a]key saved[/] — leave empty to keep, enter new to replace" if cfg.get("api_key") else "no key saved yet"
+        yield _bar(f"[bold]Connect[/]  [dim]›[/]  {self.provider_name}")
+        yield Vertical(
+            Static(f"[bold]Server API key for {self.provider_name}[/]  [dim](optional — protects your deployed endpoint, not your login)[/]"),
+            Static(f"  [dim]{has_key}[/]{hint}"),
+            Input(placeholder="Bearer key", password=True, id="api-key"),
+            Static("  [dim]Enter save · Esc back · stored in the local config file[/]"),
+            classes="panel",
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#api-key", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        key = event.value.strip()
+        if key:
+            cfg = load_provider_config(self.provider_name)
+            cfg["api_key"] = key
+            save_provider_config(self.provider_name, cfg)
+        self.notify(f"{self.provider_name} connected." if key else f"{self.provider_name}: key unchanged.")
+        self.app.pop_screen()
+
+
+class ConnectScreen(Screen[None]):
+    """List providers; Enter picks one and asks for its API key."""
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+
+    def compose(self) -> ComposeResult:
+        yield _bar("[bold]Connect a provider[/]")
+        yield Vertical(
+            Static("[dim]Select a provider · Enter to sign in (browser/SDK login)[/]"),
+            OptionList(id="provider-list"),
+            classes="panel",
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+        self.query_one("#provider-list", OptionList).focus()
+
+    def on_screen_resume(self) -> None:
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        ol = self.query_one("#provider-list", OptionList)
+        ol.clear_options()
+        for st in get_all_provider_statuses():
+            dot = "[#3fa36a]●[/]" if st.ready else "[#d4a72c]○[/]"
+            has_key = bool(load_provider_config(st.name).get("api_key"))
+            bal = fmt_balance(self.app._balances.get(st.name, {}))  # type: ignore[attr-defined]
+            if st.ready:
+                tail = "connected" + (f"  {bal}" if bal else "") + ("  [dim]· server key set[/]" if has_key else "")
+            else:
+                tail = f"login required · {st.install_hint}" if not st.cli_found else "login required"
+            active = "  [bold #3fa36a]default[/]" if st.name == self.app.active_provider else ""  # type: ignore[attr-defined]
+            ol.add_option(Option(f"{dot} {st.name:<8s} [dim]{tail}[/]{active}", id=st.name))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if event.option_id:
+            self.app.push_screen(LoginScreen(str(event.option_id)))
+
+
+class ConfirmScreen(ModalScreen[bool]):
+    """Confirm before spawning a (billable) run."""
+
+    BINDINGS = [
+        Binding("y", "confirm(True)", "Yes"),
+        Binding("enter", "confirm(True)", "Launch"),
+        Binding("n", "confirm(False)", "No"),
+        Binding("escape", "confirm(False)", "Cancel"),
+    ]
+    DEFAULT_CSS = """
+    ConfirmScreen { align: center middle; background: #000000 60%; }
+    #confirm-box {
+        width: 64; height: auto; padding: 1 2;
+        border: round #2e7d4f; background: #111513;
+    }
+    """
+
+    def __init__(self, provider: str, preset: dict[str, Any]) -> None:
+        super().__init__()
+        self.provider = provider
+        self.preset = preset
+
+    def compose(self) -> ComposeResult:
+        p = self.preset
+        gpu, timeout = str(p.get("gpu", "T4")), str(p.get("timeout", "4h"))
+        cost = estimate_preset_cost(self.provider, gpu, timeout)
+        engine = get_active_engine()
+        image = str(load_config().get("docker_image") or engine.default_image or "(not set)")
+        cache = str(p.get("cache", "turbo4"))
+        warn = ""
+        if engine.kv_cache_types and cache.startswith("turbo") and "turboquant" not in image.lower():
+            warn = f"\n  [#d4a72c]⚠ cache {cache} needs a TurboQuant image; this one may reject it (use q8_0).[/]\n"
+        yield Vertical(
+            Static(f"[bold #3fa36a]Launch this model?[/]\n"),
+            Static(
+                f"  [bold]{p.get('model_id')}[/]\n"
+                f"  provider [bold]{self.provider}[/]  ·  {gpu}  ·  {timeout}"
+                + (f"  ·  cache {p.get('cache', 'turbo4')}" if get_active_engine().kv_cache_types else "")
+                + "\n"
+                f"  estimate {cost}\n"
+            ),
+            Static(f"  [dim]engine {engine.name} · image {image}[/]{warn}"),
+            Static("  [bold #3fa36a]y/Enter[/] launch   [bold #d4574c]n/Esc[/] cancel"),
+            id="confirm-box",
+        )
+
+    def action_confirm(self, value: bool) -> None:
+        self.dismiss(value)
+
+
+class HelpScreen(Screen[None]):
+    """Keyboard cheat sheet."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Back"),
+        Binding("question_mark", "app.pop_screen", "Back", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield _bar("[bold]Keyboard[/]")
+        yield Vertical(
+            Static(
+                "\n".join(
+                    [
+                        "  [bold #3fa36a]↑/↓ j/k[/]   move          [bold #3fa36a]Enter[/]  launch in new tab",
+                        "  [bold #3fa36a]f[/]         favorite      [bold #3fa36a]m[/]      edit model/GPU",
+                        "  [bold #3fa36a]p / ⇧Tab[/]  provider      [bold #3fa36a]t[/]      trending",
+                        "  [bold #3fa36a]a[/]         active runs   [bold #3fa36a]s[/]      settings",
+                        "  [bold #3fa36a]c[/]         connect       [bold #3fa36a]r[/]      re-check",
+                        "  [bold #3fa36a]/[/]         command bar   [bold #3fa36a]?[/]      this help",
+                        "  [bold #3fa36a]x[/]         stop tab      [bold #3fa36a]Ctrl+Q[/] quit",
+                        "",
+                        "  [dim]Commands: /search <q> /run /provider <name> /trending /ps /usage /settings /help /quit[/]",
+                    ]
+                )
+            ),
+            classes="panel",
+        )
+        yield Footer()
+
+
+class SessionPane(Vertical):
+    """Single independent run instance inside a tab."""
+
+    def __init__(self, provider_name: str, preset: dict[str, Any], tab_id: str) -> None:
         super().__init__()
         self.provider_name = provider_name
         self.preset = preset
+        self.tab_id = tab_id
         self._proc: subprocess.Popen[str] | None = None
         self._url: str = ""
+        self._started = time.monotonic()
+        self._rc: int | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
-        yield Vertical(
-            Static(
-                f"[bold]SESSION[/]  provider: {self.provider_name}  model: {self.preset.get('model_id')}  gpu: {self.preset.get('gpu', 'T4')}",
-                id="session-head",
-            ),
-            Static("  Status: starting...", id="session-url"),
-            Log(id="session-log", highlight=False),
+        yield Static(
+            f"[bold]{self.preset.get('model_id')}[/]  [dim]·[/]  {self.preset.get('gpu', 'T4')}  [dim]·[/]  {self.preset.get('timeout', '4h')}",
+            classes="section-title",
         )
-        yield Footer()
+        yield Static("  Status: starting...", id=f"url-{self.tab_id}")
+        yield Log(id=f"log-{self.tab_id}", highlight=False, classes="session-log")
 
     def on_mount(self) -> None:
         prov_cfg = load_provider_config(self.provider_name)
@@ -255,12 +673,23 @@ class SessionScreen(Screen[None]):
             gguf_filename=str(self.preset.get("gguf_filename", "")),
             api_key=str(prov_cfg.get("api_key", "")),
             hf_token=get_hf_token(),
+            with_cache=bool(get_active_engine().kv_cache_types),
         )
         if argv[0] == "modserve":
             argv = [sys.executable, "-m", "src.cli", *argv[1:]]
-        log = self.query_one("#session-log", Log)
+        log = self.query_one(f"#log-{self.tab_id}", Log)
         log.write_line(f"$ {' '.join(redact_argv(argv))}")
         threading.Thread(target=self._run_proc, args=(argv,), daemon=True).start()
+        self.set_interval(1.0, self._tick)
+
+    def _tick(self) -> None:
+        if self._url or self._rc is not None:
+            return
+        spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 10) % 10]
+        secs = int(time.monotonic() - self._started)
+        self.query_one(f"#url-{self.tab_id}", Static).update(
+            f"  [#d4a72c]{spin}[/] starting… {secs // 60}m{secs % 60:02d}s"
+        )
 
     def _run_proc(self, argv: list[str]) -> None:
         try:
@@ -274,25 +703,29 @@ class SessionScreen(Screen[None]):
             for line in self._proc.stdout:
                 self.app.call_from_thread(self._append_line, line.rstrip("\n"))
             rc = self._proc.wait()
-            self.app.call_from_thread(self._append_line, f"[exit code {rc}]")
+            self.app.call_from_thread(self._finished, rc)
         except Exception as exc:
             self.app.call_from_thread(self._append_line, f"[error: {exc}]")
+            self.app.call_from_thread(self._finished, -1)
+
+    def _finished(self, rc: int) -> None:
+        self._rc = rc
+        self._append_line(f"[exit code {rc}]")
+        color = "#3fa36a" if rc == 0 else "#d4574c"
+        self.query_one(f"#url-{self.tab_id}", Static).update(
+            f"  [{color}]■ exited ({rc})[/]  " + (f"[dim]{self._url}[/]" if self._url else "")
+        )
 
     def _append_line(self, line: str) -> None:
-        self.query_one("#session-log", Log).write_line(line)
+        self.query_one(f"#log-{self.tab_id}", Log).write_line(line)
         match = _URL_RE.search(line)
         if match and not self._url:
             self._url = match.group(0)
-            self.query_one("#session-url", Static).update(
-                f"  URL: [bold green]{self._url}[/]  (API: {self._url}/v1/chat/completions)"
+            self.query_one(f"#url-{self.tab_id}", Static).update(
+                f"  [#3fa36a]●[/] running  [bold #3fa36a]{self._url}[/]  (API: {self._url}/v1/chat/completions)"
             )
 
-    def action_stop_session(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            self.notify("Stopping session...")
-
-    def on_unmount(self) -> None:
+    def stop(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             self._proc.terminate()
             try:
@@ -300,9 +733,110 @@ class SessionScreen(Screen[None]):
             except subprocess.TimeoutExpired:
                 self._proc.kill()
 
-    def action_stop_and_back(self) -> None:
-        self.action_stop_session()
-        self.app.pop_screen()
+
+class SessionsScreen(Screen[None]):
+    """Multi-tab viewer holding multiple concurrent run instances."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Launcher"),
+        Binding("x", "stop_active_tab", "Stop Tab"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._counter = 0
+        self._panes: dict[str, SessionPane] = {}
+
+    def compose(self) -> ComposeResult:
+        yield _bar("[bold]Active runs[/]  [dim]·  Esc keeps them running[/]")
+        yield TabbedContent(id="run-tabs")
+        yield Footer()
+
+    def add_run(self, provider_name: str, preset: dict[str, Any]) -> str:
+        self._counter += 1
+        tab_id = f"run-{self._counter}"
+        short_model = str(preset.get("model_id", "model")).split("/")[-1][:18]
+        title = f"{provider_name}:{short_model}"
+        pane = SessionPane(provider_name, preset, tab_id)
+        self._panes[tab_id] = pane
+        tabs = self.query_one("#run-tabs", TabbedContent)
+        tabs.add_pane(TabPane(title, pane, id=tab_id))
+        tabs.active = tab_id
+        return tab_id
+
+    def action_stop_active_tab(self) -> None:
+        tabs = self.query_one("#run-tabs", TabbedContent)
+        active = tabs.active
+        if not active or active not in self._panes:
+            return
+        pane = self._panes.pop(active)
+        pane.stop()
+        tabs.remove_pane(active)
+        self.notify(f"Stopped {pane.provider_name} session.")
+        if not self._panes:
+            self.app.pop_screen()
+
+    def stop_all(self) -> None:
+        for pane in list(self._panes.values()):
+            pane.stop()
+        self._panes.clear()
+
+
+COMMANDS: list[tuple[str, str]] = [
+    ("/search ", "search Hugging Face models"),
+    ("/run", "launch the highlighted model"),
+    ("/provider modal", "switch to Modal"),
+    ("/provider colab", "switch to Colab"),
+    ("/connect", "connect a provider / set API key"),
+    ("/trending", "reset to trending models"),
+    ("/size ", "max model size in B params"),
+    ("/limit ", "models per fetch"),
+    ("/days ", "max model age in days"),
+    ("/model", "edit model / GPU / timeout"),
+    ("/settings", "open settings"),
+    ("/ps", "list running sessions"),
+    ("/usage", "show usage"),
+    ("/help", "keyboard help"),
+    ("/quit", "exit"),
+]
+
+
+def fmt_balance(info: dict[str, str]) -> str:
+    """Colour-coded: spent (amber ↗) vs remaining balance (green ◉); missing parts are hidden."""
+    parts = []
+    if info.get("spent"):
+        parts.append(f"[#d4a72c]↗ spent {info['spent']}[/]")
+    if info.get("balance"):
+        parts.append(f"[#3fa36a]◉ balance {info['balance']}[/]")
+    return "  ".join(parts)
+
+
+class CmdInput(Input):
+    """Command bar; Tab/↑/↓ drive the suggestion popup."""
+
+    async def on_key(self, event: Any) -> None:
+        pop = self.app.query_one("#cmd-suggest", OptionList)
+        if not pop.display:
+            return
+        if event.key == "tab":
+            event.prevent_default()
+            event.stop()
+            self.app.accept_suggestion()  # type: ignore[attr-defined]
+        elif event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            self.app.accept_suggestion()  # type: ignore[attr-defined]
+            if not self.value.endswith(" "):  # no argument needed -> run it
+                await self.action_submit()
+        elif event.key in ("down", "up"):
+            event.prevent_default()
+            event.stop()
+            pop.action_cursor_down() if event.key == "down" else pop.action_cursor_up()
+        elif event.key == "escape":
+            event.prevent_default()
+            event.stop()
+            pop.display = False
+            self.app.query_one("#model-list", OptionList).focus()
 
 
 _LOAD_MORE_ID = "__load_more__"
@@ -312,57 +846,161 @@ class ModserveApp(App[None]):
     """Fast, keyboard-first launcher TUI for modserve."""
 
     TITLE = "modserve ui"
+    CSS = """
+    Screen {
+        layout: vertical;
+        background: #0d0f0e;
+        color: #d8e2dc;
+    }
+    #topbar, .topbar {
+        height: 1;
+        padding: 0 2;
+        background: #151917;
+        dock: top;
+        color: #d8e2dc;
+    }
+    #main {
+        height: 1fr;
+        padding: 1 2 0 2;
+    }
+    #models-header {
+        height: 1;
+        margin-bottom: 1;
+        color: #7c8c82;
+    }
+    #search {
+        height: 3;
+        margin-bottom: 0;
+        border: round #243029;
+        background: #151917;
+    }
+    #search:focus { border: round #2e7d4f; }
+    #cols {
+        height: 1;
+        padding: 0 3;
+        color: #5d6d63;
+    }
+    #model-list {
+        height: 1fr;
+        border: round #243029;
+        background: #111513;
+        padding: 0 1;
+        transition: background 150ms, color 150ms;
+    }
+    #model-list:focus {
+        border: round #2e7d4f;
+    }
+    #model-list > .option-list--option-highlighted {
+        background: #1c3326;
+        color: #e6f4ec;
+    }
+    #providers {
+        height: auto;
+        margin-top: 1;
+        color: #8fa396;
+    }
+    #cmd-suggest {
+        dock: bottom;
+        display: none;
+        height: auto;
+        max-height: 10;
+        margin: 0 2 4 2;
+        border: round #2e7d4f;
+        background: #151917;
+    }
+    #cmd-suggest > .option-list--option-highlighted {
+        background: #1c3326;
+        color: #e6f4ec;
+    }
+    #cmd-input {
+        dock: bottom;
+        margin: 0 2 1 2;
+        border: round #243029;
+        background: #151917;
+        color: #d8e2dc;
+        transition: background 150ms, color 150ms;
+    }
+    #cmd-input:focus {
+        border: round #2e7d4f;
+    }
+    #session-log, #cmd-log, #login-log, .session-log {
+        height: 1fr;
+        border: round #243029;
+        background: #111513;
+        padding: 0 1;
+    }
+    .panel {
+        height: auto;
+        padding: 1 2;
+        background: #0d0f0e;
+    }
+    .section-title {
+        margin-top: 1;
+        margin-bottom: 0;
+        color: #3fa36a;
+    }
+    .field-label {
+        height: 1;
+        color: #7c8c82;
+        margin-top: 1;
+    }
+    .row-2, .row-3 {
+        height: auto;
+    }
+    .row-2 > Input, .row-3 > Input {
+        width: 1fr;
+        margin-right: 1;
+    }
+    """
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
+        Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("j", "move_down", "Down", show=False),
         Binding("k", "move_up", "Up", show=False),
         Binding("enter", "launch_preset", "Launch"),
         Binding("f", "favorite_selected", "Favorite"),
         Binding("p", "toggle_provider", "Provider"),
+        Binding("shift+tab", "toggle_provider", "Switch Provider"),
         Binding("m", "open_picker", "Model"),
+        Binding("a", "open_sessions", "Runs"),
         Binding("s", "open_settings", "Settings"),
         Binding("c", "connect_missing", "Connect"),
         Binding("t", "load_trending", "Trending"),
         Binding("r", "refresh_status", "Re-check"),
         Binding("/", "focus_command", "Command"),
+        Binding("ctrl+f", "focus_search", "Search"),
+        Binding("question_mark", "open_help", "Help"),
     ]
 
     def __init__(self) -> None:
         super().__init__()
         self.active_provider = get_active_provider_name()
         self._trending: list[dict[str, Any]] = []
-        self._trending_limit = 5
+        self._engine = get_active_engine()
+        self._balances: dict[str, dict[str, str]] = {}
+        self._page_size = get_page_size()
+        self._max_age_days = get_max_age_days()
+        self._trending_limit = self._page_size
+        self._max_params_b = get_max_params_b()
         self._search_query = ""
         self._visible_models: list[dict[str, Any]] = []
+        self._loading_trending = False
+        self._sessions_screen: SessionsScreen | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
+        yield Static("", id="topbar")
         yield Vertical(
-            Static("", id="badges"),
-            Static("[bold]FAVORITES & TRENDING (<=60B)[/] [dim](j/k move, Enter launch, f favorite)[/]", id="models-header"),
+            Static("", id="models-header"),
+            Input(placeholder="🔍 search Hugging Face models (Enter to search, empty to reset)", id="search"),
+            Static("", id="cols"),
             OptionList(id="model-list"),
             Static("", id="providers"),
-            Static("", id="footer-info"),
-            Input(
-                placeholder="/search <q>  /run  /provider colab  /trending  /settings  /ps  /usage  /quit",
-                suggester=SuggestFromList(
-                    [
-                        "/search ",
-                        "/run",
-                        "/provider modal",
-                        "/provider colab",
-                        "/trending",
-                        "/settings",
-                        "/model",
-                        "/ps",
-                        "/usage",
-                        "/connect",
-                        "/quit",
-                    ],
-                    case_sensitive=False,
-                ),
-                id="cmd-input",
-            ),
+            id="main",
+        )
+        yield OptionList(id="cmd-suggest")
+        yield CmdInput(
+            placeholder="❯ type / for commands  (Tab completes)",
+            select_on_focus=False,
+            id="cmd-input",
         )
         yield Footer()
 
@@ -370,18 +1008,50 @@ class ModserveApp(App[None]):
         self._render_view()
         self.query_one("#model-list", OptionList).focus()
         if not any(s.ready for s in get_all_provider_statuses()):
-            self.push_screen(SettingsScreen(self.active_provider))
+            self.push_screen(ConnectScreen())
         self.action_load_trending(silent=True)
+        self.refresh_balances()
+
+    def refresh_balances(self) -> None:
+        def _worker() -> None:
+            for st in get_all_provider_statuses():
+                if st.ready:
+                    self._balances[st.name] = fetch_provider_balance(st.name)
+            self.call_from_thread(self._render_view)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def on_screen_resume(self) -> None:
         self._render_view()
         self.query_one("#model-list", OptionList).focus()
 
+    def _model_row(self, preset: dict[str, Any]) -> str:
+        gpu = str(preset.get("gpu", "T4"))
+        timeout = str(preset.get("timeout", "4h"))
+        cache = str(preset.get("cache", "turbo4")) if self._engine.kv_cache_types else "—"
+        cost = estimate_preset_cost(self.active_provider, gpu, timeout)
+        mid = str(preset.get("model_id", ""))
+        return f"{mid:<46.46s}  {gpu:<9s}  {timeout:<4s}  {cache:<6s}  {cost}"
+
     def _render_view(self) -> None:
         statuses = get_all_provider_statuses()
-        badge_line = "  ".join(s.badge.replace("[", r"\[") for s in statuses)
-        self.query_one("#badges", Static).update(
-            f"{badge_line}    active: [bold]{self.active_provider}[/]"
+        running = len(self._sessions_screen._panes) if self._sessions_screen else 0
+        active_ready = any(s.ready and s.name == self.active_provider for s in statuses)
+        dot = "[#3fa36a]●[/]" if active_ready else "[#d4a72c]○[/]"
+        sep = "  [dim]│[/]  "
+        self._engine = get_active_engine()
+        parts = [
+            "[bold #3fa36a]◆ modserve[/]",
+            f"{dot} [bold]{self.active_provider}[/]",
+            f"[dim]{self._engine.name}[/]",
+        ]
+        balance = fmt_balance(self._balances.get(self.active_provider, {}))
+        if balance:
+            parts.append(balance)
+        parts += [f"runs: {running}", "[dim]? help[/]"]
+        self.query_one("#topbar", Static).update(sep.join(parts))
+        self.query_one("#cols", Static).update(
+            f"{'MODEL':<46.46s}  {'GPU':<9s}  {'TTL':<4s}  {'CACHE' if self._engine.kv_cache_types else '':<6s}  EST."
         )
 
         favorites = get_presets()
@@ -391,54 +1061,29 @@ class ModserveApp(App[None]):
         prev_idx = option_list.highlighted or 0
         option_list.clear_options()
 
-        for p in favorites:
-            gpu = str(p.get("gpu", "T4"))
-            timeout = str(p.get("timeout", "4h"))
-            cache = str(p.get("cache", "turbo4"))
-            cost = estimate_preset_cost(self.active_provider, gpu, timeout)
-            self._visible_models.append(p)
-            option_list.add_option(
-                Option(f"★ {p['model_id']} | {gpu} | {timeout} | {cache} | {cost}")
-            )
-
-        for p in self._trending:
-            mid = str(p.get("model_id", ""))
-            if mid in fav_ids:
-                continue
-            gpu = str(p.get("gpu", "T4"))
-            timeout = str(p.get("timeout", "4h"))
-            cache = str(p.get("cache", "turbo4"))
-            cost = estimate_preset_cost(self.active_provider, gpu, timeout)
-            self._visible_models.append(p)
-            option_list.add_option(
-                Option(f"  {mid} | {gpu} | {timeout} | {cache} | {cost}")
-            )
+        trending = [p for p in self._trending if str(p.get("model_id", "")) not in fav_ids]
+        for marker, presets in (("★", favorites), (" ", trending)):
+            for p in presets:
+                self._visible_models.append(p)
+                option_list.add_option(Option(f"{marker} {self._model_row(p)}"))
 
         option_list.add_option(Option("  Load more...", id=_LOAD_MORE_ID))
         if self._visible_models:
             option_list.highlighted = min(prev_idx, len(self._visible_models) - 1)
 
-        header = "[bold]FAVORITES & TRENDING (<=60B)[/]"
-        if self._search_query:
+        header = f"[bold]FAVORITES & TRENDING (<={int(self._max_params_b)}B · {self._max_age_days}d)[/]"
+        if self._loading_trending:
+            header += "  [yellow]fetching…[/]"
+        elif self._search_query:
             header += f"  [dim]search: {self._search_query!r}[/]"
-        self.query_one("#models-header", Static).update(
-            f"{header} [dim](j/k move, Enter launch, f favorite)[/]"
-        )
+        self.query_one("#models-header", Static).update(header)
 
-        provider_lines = ["\n[bold]PROVIDERS[/]"]
-        for s in statuses:
-            state = r"[green]\[OK][/]" if s.ready else r"[yellow]\[SETUP][/]"
-            extra = (
-                f"config: {s.config_path}"
-                if s.ready
-                else rf"install: {s.install_hint} (press \[c] or \[r] Re-check)"
-            )
-            provider_lines.append(f"  {state} {s.name:6s}  {extra}")
+        provider_lines = [
+            rf"  [#d4a72c]○[/] {st.name}: install {st.install_hint} (\[c] connect · \[r] re-check)"
+            for st in statuses
+            if not st.ready
+        ]
         self.query_one("#providers", Static).update("\n".join(provider_lines))
-
-        self.query_one("#footer-info", Static).update(
-            f"\n  Config: {get_config_path()}\n"
-        )
 
     def _selected_preset(self) -> dict[str, Any]:
         option_list = self.query_one("#model-list", OptionList)
@@ -448,8 +1093,10 @@ class ModserveApp(App[None]):
         return get_presets()[0]
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id != "model-list":
+            return
         if event.option_id == _LOAD_MORE_ID:
-            self._trending_limit += 5
+            self._trending_limit += self._page_size
             self.action_load_trending()
             return
         self.action_launch_preset()
@@ -476,23 +1123,39 @@ class ModserveApp(App[None]):
         self.notify(f"Added to favorites: {mid}")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search":
+            event.stop()
+            self._search_query = event.value.strip()
+            self._trending_limit = self._page_size
+            self.query_one("#model-list", OptionList).focus()
+            self.action_load_trending()
+            return
         if event.input.id != "cmd-input":
             return
+        event.stop()
         cmd, arg = parse_slash_command(event.value)
         event.input.value = ""
+        self.query_one("#cmd-suggest", OptionList).display = False
+        if not cmd:
+            return
         self.query_one("#model-list", OptionList).focus()
         if cmd in ("quit", "exit", "q"):
             self.exit()
         elif cmd in ("settings", "config", "s"):
             self.action_open_settings()
+        elif cmd in ("help", "?"):
+            self.action_open_help()
         elif cmd in ("run", "launch"):
             self.action_launch_preset()
         elif cmd in ("model", "picker", "m"):
             self.action_open_picker()
         elif cmd == "search":
             self._search_query = arg
-            self._trending_limit = 5
+            self._trending_limit = self._page_size
+            self.query_one("#search", Input).value = arg
             self.action_load_trending()
+        elif cmd in ("size", "limit", "days"):
+            self._set_fetch(cmd, arg)
         elif cmd == "provider" and arg in PROVIDERS:
             self.active_provider = arg
             self._render_view()
@@ -516,29 +1179,139 @@ class ModserveApp(App[None]):
             self.action_connect_missing()
         elif cmd == "trending":
             self._search_query = ""
+            self.query_one("#search", Input).value = ""
             self.action_load_trending()
         elif cmd:
             self.notify(f"Unknown command: /{cmd}", severity="warning")
 
+    def on_key(self, event: Any) -> None:
+        if len(self.screen_stack) != 1:
+            return
+        if event.key == "shift+tab":
+            event.prevent_default()
+            event.stop()
+            self.action_toggle_provider()
+            return
+        if (
+            event.key == "escape"
+            and self.focused is not None
+            and self.focused.id in ("cmd-input", "search")
+        ):
+            event.prevent_default()
+            self.query_one("#model-list", OptionList).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "cmd-input":
+            return
+        pop = self.query_one("#cmd-suggest", OptionList)
+        val = event.value.lower()
+        matches = [(c, d) for c, d in COMMANDS if val.startswith("/") and c.startswith(val) and c != val]
+        pop.clear_options()
+        for c, d in matches:
+            pop.add_option(Option(f"[bold #3fa36a]{c.strip():<18s}[/] [dim]{d}[/]", id=c))
+        pop.display = bool(matches)
+        if matches:
+            pop.highlighted = 0
+
+    def accept_suggestion(self) -> None:
+        pop = self.query_one("#cmd-suggest", OptionList)
+        idx = pop.highlighted
+        if idx is None:
+            return
+        cmd = pop.get_option_at_index(idx).id or ""
+        inp = self.query_one("#cmd-input", Input)
+        inp.value = cmd
+        inp.cursor_position = len(cmd)
+
+    _MAIN_ONLY = frozenset({
+        "move_down", "move_up", "launch_preset", "favorite_selected", "toggle_provider",
+        "open_picker", "open_sessions", "open_settings", "connect_missing", "load_trending",
+        "refresh_status", "focus_command", "focus_search", "open_help",
+    })
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Launcher shortcuts must not leak into other screens (e.g. Enter on the login screen)."""
+        if action in self._MAIN_ONLY and len(self.screen_stack) > 1:
+            return False
+        return True
+
+    def action_focus_search(self) -> None:
+        self.query_one("#search", Input).focus()
+
+    def _set_fetch(self, key: str, arg: str) -> None:
+        try:
+            val = float(arg.rstrip("bBdD"))
+            if val <= 0:
+                raise ValueError
+        except ValueError:
+            self.notify(f"/{key} needs a positive number, e.g. /{key} 14", severity="error")
+            return
+        if key == "size":
+            self._max_params_b = val
+            save_fetch_settings(max_params_b=val)
+        elif key == "limit":
+            self._page_size = int(val)
+            save_fetch_settings(page_size=self._page_size)
+        else:
+            self._max_age_days = int(val)
+            save_fetch_settings(max_age_days=self._max_age_days)
+        self._trending_limit = self._page_size
+        self.action_load_trending()
+
     def action_focus_command(self) -> None:
-        self.query_one("#cmd-input", Input).focus()
+        inp = self.query_one("#cmd-input", Input)
+        inp.focus()
+        if not inp.value:
+            inp.value = "/"
+            inp.cursor_position = 1
+
+    def _launch_in_tab(self, provider_name: str, preset: dict[str, Any]) -> None:
+        if self._sessions_screen is None:
+            self._sessions_screen = SessionsScreen()
+        screen = self._sessions_screen
+        if screen not in self.screen_stack:
+            self.push_screen(screen)
+        self.call_after_refresh(screen.add_run, provider_name, preset)
+
+    def action_open_sessions(self) -> None:
+        if self._sessions_screen is None or not self._sessions_screen._panes:
+            self.notify("No active runs yet. Press Enter on a model to start.")
+            return
+        self.push_screen(self._sessions_screen)
 
     def action_launch_preset(self) -> None:
         option_list = self.query_one("#model-list", OptionList)
         idx = option_list.highlighted
         if idx is not None and idx == len(self._visible_models):
-            self._trending_limit += 5
+            self._trending_limit += self._page_size
             self.action_load_trending()
             return
-        self.push_screen(SessionScreen(self.active_provider, self._selected_preset()))
+        preset = self._selected_preset()
+        provider = self.active_provider
+
+        def _done(ok: bool | None) -> None:
+            if ok:
+                self._launch_in_tab(provider, preset)
+
+        self.push_screen(ConfirmScreen(provider, preset), _done)
+
+    def on_unmount(self) -> None:
+        if self._sessions_screen is not None:
+            self._sessions_screen.stop_all()
 
     def action_open_picker(self) -> None:
         self.push_screen(PickerScreen(self.active_provider, self._selected_preset()))
+
+    def action_open_help(self) -> None:
+        if len(self.screen_stack) == 1:
+            self.push_screen(HelpScreen())
 
     def action_open_settings(self) -> None:
         self.push_screen(SettingsScreen(self.active_provider))
 
     def action_toggle_provider(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
         names = [s.name for s in get_all_provider_statuses()]
         if not names:
             return
@@ -551,39 +1324,45 @@ class ModserveApp(App[None]):
 
     def action_refresh_status(self) -> None:
         self._render_view()
+        self.refresh_balances()
 
     def action_load_trending(self, silent: bool = False) -> None:
+        self._loading_trending = True
+        self._render_view()
+        max_b = self._max_params_b
         if not silent:
             label = f"searching '{self._search_query}'" if self._search_query else "trending"
-            self.notify(f"Fetching HF GGUF {label} (<=60B)...")
+            self.notify(f"Fetching HF {fmt.upper() or 'text-generation'} {label} (<={int(max_b)}B)...")
         limit = self._trending_limit
+        max_age = self._max_age_days
+        fmt = self._engine.model_format
         query = self._search_query
 
         def _worker() -> None:
             presets = fetch_trending_gguf_presets(
-                max_params_b=60.0,
+                max_params_b=max_b,
                 limit=limit,
                 search=query,
+                max_age_days=max_age,
+                model_format=fmt,
             )
+            self._loading_trending = False
             if not presets:
+                self.call_from_thread(self._render_view)
                 if not silent:
                     self.call_from_thread(
                         self.notify,
-                        "No GGUF models found (offline or no match).",
+                        f"No {fmt.upper() or 'text-generation'} models found (offline or no match).",
                         severity="warning",
                     )
                 return
             self._trending = presets
             self.call_from_thread(self._render_view)
             if not silent:
-                self.call_from_thread(self.notify, f"Loaded {len(presets)} model(s) (<=60B).")
+                self.call_from_thread(self.notify, f"Loaded {len(presets)} model(s) (<={int(max_b)}B).")
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def action_connect_missing(self) -> None:
-        for s in get_all_provider_statuses():
-            if not s.ready:
-                hint = s.install_hint if not s.cli_found else f"modserve auth --provider {s.name}"
-                self.notify(f"{s.name}: {hint}", title="Connect provider")
-                return
-        self.notify("All providers are ready.", title="Providers")
+        if len(self.screen_stack) == 1:
+            self.push_screen(ConnectScreen())

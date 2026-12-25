@@ -12,13 +12,13 @@ from typing import Any
 import modal
 
 try:
-    from engines import ENGINES
+    from engines import ENGINES, get_engine
 except ImportError:
-    from src.engines import ENGINES  # type: ignore[import-not-found]
+    from src.engines import ENGINES, get_engine  # type: ignore[import-not-found]
 
 _SUFFIX = os.environ.get("MODERVE_SUFFIX", "")
 app = modal.App(f"llm-{_SUFFIX}" if _SUFFIX else "llm")
-engine = ENGINES["llamacpp"]
+engine = get_engine()  # build time: MODSERVE_ENGINE env (selected by the CLI)
 sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)
 hf_vol = modal.Volume.from_name("hf-cache", create_if_missing=True)
 kv_vol = modal.Volume.from_name("kv-cache", create_if_missing=True)
@@ -54,6 +54,23 @@ _DEV_NGL = "MODSERVE_NGL"
 _DEV_DFLASH = "MODSERVE_DFLASH_MODEL"
 _DEV_SPEC_TYPE = "MODSERVE_SPEC_TYPE"
 _DEV_SPEC_DRAFT_N_MAX = "MODSERVE_SPEC_DRAFT_N_MAX"
+
+
+def _runtime_engine():
+    """Engine for this container: env (dev) or the session record (deployed)."""
+    key = os.environ.get(_DEV_SESSION, "current")
+    sc: dict[str, Any] = {}
+    for attempt in range(3):  # a transient Dict error must not silently select llama.cpp
+        try:
+            sc = sessions.get(key, {})
+            break
+        except Exception:
+            time.sleep(0.5 * (attempt + 1))
+    return get_engine(
+        os.environ.get("MODSERVE_ENGINE", "") or sc.get("engine", ""),
+        cmd=os.environ.get("MODSERVE_ENGINE_CMD", "") or sc.get("engine_cmd", ""),
+        health_path=os.environ.get("MODSERVE_ENGINE_HEALTH", "") or sc.get("engine_health", ""),
+    )
 
 
 def _config() -> dict[str, Any]:
@@ -124,13 +141,14 @@ def _serve() -> "KVSlotStore | None":
 
     model = _resolve_model(c["model"], c["gguf"], c["hf"])
 
+    rt_engine = _runtime_engine()
     slot_store: KVSlotStore | None = None
-    if os.path.isdir(_KV_SLOT_PATH) or os.path.isdir(os.path.dirname(_KV_SLOT_PATH)):
+    if rt_engine.supports_kv_slots and (os.path.isdir(_KV_SLOT_PATH) or os.path.isdir(os.path.dirname(_KV_SLOT_PATH))):
         slot_store = KVSlotStore(_KV_SLOT_PATH, c["model"], key, ttl_seconds=_KV_SLOT_TTL_SECONDS, volume=kv_vol)
         slot_store.cleanup_stale()  # prune stale slots for this model on container start
 
-    cmd = engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"])
-    safe = list(cmd)
+    cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"])
+    safe = [arg.replace(c["key"], "<redacted>") if c["key"] else arg for arg in cmd]
     if "--api-key" in safe:
         safe[safe.index("--api-key") + 1] = "<redacted>"
     print(f"Starting: {safe}", flush=True)
@@ -361,24 +379,26 @@ class _S:
             self._sift = None
             self._sift_ready = True  # no retry — let requests pass through
 
+    def _health_url(self) -> str:
+        if getattr(self, "_engine_obj", None) is None:
+            self._engine_obj = _runtime_engine()  # resolve once, not on every poll
+        return f"http://127.0.0.1:{_INTERNAL_PORT}{self._engine_obj.health_path}"
+
     def _wait_for_server(self):
         deadline = time.time() + _SERVER_READY_TIMEOUT
         while time.time() < deadline:
             try:
                 import urllib.request
                 from urllib.error import URLError
-                urllib.request.urlopen(
-                    f"http://127.0.0.1:{_INTERNAL_PORT}/health",
-                    timeout=5,
-                )
+                urllib.request.urlopen(self._health_url(), timeout=5)
                 self._server_ready = True
-                print("llama-server ready", flush=True)
+                print(f"{self._engine_obj.name} server ready", flush=True)
                 self._restore_slot_once()
                 self._watch_server()
                 return
             except (URLError, OSError):
                 time.sleep(_SERVER_READY_INTERVAL)
-        print("Warning: llama-server did not respond within timeout", flush=True)
+        print("Warning: engine server did not respond within timeout", flush=True)
 
     def _restore_slot_once(self) -> None:
         """Load the session's KV slot into this container once, at boot.
@@ -403,17 +423,14 @@ class _S:
                 try:
                     import urllib.request
                     from urllib.error import URLError
-                    urllib.request.urlopen(
-                        f"http://127.0.0.1:{_INTERNAL_PORT}/health",
-                        timeout=5,
-                    )
+                    urllib.request.urlopen(self._health_url(), timeout=5)
                     if not self._server_ready:
                         self._server_ready = True
-                        print("llama-server recovered", flush=True)
+                        print("engine server recovered", flush=True)
                 except (URLError, OSError):
                     if self._server_ready:
                         self._server_ready = False
-                        print("llama-server unavailable, will retry", flush=True)
+                        print("engine server unavailable, will retry", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     @modal.exit()
@@ -552,7 +569,7 @@ class _S:
                     await asyncio.sleep(0.5)
             if not self._server_ready:
                 return JSONResponse(
-                    {"error": {"message": "llama-server is still starting", "type": "not_ready"}},
+                    {"error": {"message": "inference server is still starting", "type": "not_ready"}},
                     status_code=503,
                     headers={"Retry-After": "10"},
                 )
@@ -589,7 +606,7 @@ class _S:
                 if "refused" in err_msg.lower() or "closed" in err_msg.lower() or "reset" in err_msg.lower():
                     self._server_ready = False
                     return JSONResponse(
-                        {"error": {"message": "llama-server unavailable, retry", "type": "not_ready"}},
+                        {"error": {"message": "inference server unavailable, retry", "type": "not_ready"}},
                         status_code=503,
                         headers={"Retry-After": "5"},
                     )
