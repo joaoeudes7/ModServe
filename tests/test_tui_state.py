@@ -93,3 +93,37 @@ class TestTuiState:
         state.save_global_settings("modal", hf_token="")
         assert state.get_hf_token() == ""
         assert "hf_token" not in json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+class TestTuiAppMount:
+    def test_app_mounts_and_toggles_provider(self, monkeypatch, tmp_path):
+        import asyncio
+
+        import pytest
+
+        pytest.importorskip("textual")
+        from src.tui.app import ModserveApp, PickerScreen, SettingsScreen
+
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+        async def _run():
+            app = ModserveApp()
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                initial = app.active_provider
+                await pilot.press("p")
+                await pilot.pause()
+                assert app.active_provider != initial
+                await pilot.press("s")
+                await pilot.pause()
+                assert isinstance(app.screen, SettingsScreen)
+                await pilot.press("escape")
+                await pilot.pause()
+                await pilot.press("m")
+                await pilot.pause()
+                assert isinstance(app.screen, PickerScreen)
+                await pilot.press("escape")
+                await pilot.pause()
+
+        asyncio.run(_run())

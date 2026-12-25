@@ -305,6 +305,7 @@ class ModserveApp(App[None]):
     """Fast, keyboard-first launcher TUI for modserve."""
 
     TITLE = "modserve ui"
+    AUTO_FOCUS = None
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("enter", "launch_preset", "Launch"),
@@ -333,11 +334,13 @@ class ModserveApp(App[None]):
 
     def on_mount(self) -> None:
         self._render_view()
+        self.set_focus(None)
         if not any(s.ready for s in get_all_provider_statuses()):
             self.push_screen(SettingsScreen(self.active_provider))
 
     def on_screen_resume(self) -> None:
         self._render_view()
+        self.set_focus(None)
 
     def _render_view(self) -> None:
         statuses = get_all_provider_statuses()
@@ -364,7 +367,7 @@ class ModserveApp(App[None]):
             extra = (
                 f"config: {s.config_path}"
                 if s.ready
-                else f"install: {s.install_hint} (press \[c] or \[r] Re-check)"
+                else rf"install: {s.install_hint} (press \[c] or \[r] Re-check)"
             )
             provider_lines.append(f"  {state} {s.name:6s}  {extra}")
         self.query_one("#providers", Static).update("\n".join(provider_lines))
