@@ -341,7 +341,7 @@ class ModserveApp(App[None]):
 
     def _render_view(self) -> None:
         statuses = get_all_provider_statuses()
-        badge_line = "  ".join(s.badge for s in statuses)
+        badge_line = "  ".join(s.badge.replace("[", r"\[") for s in statuses)
         self.query_one("#badges", Static).update(
             f"{badge_line}    active: [bold]{self.active_provider}[/]"
         )
@@ -360,13 +360,13 @@ class ModserveApp(App[None]):
 
         provider_lines = ["\n[bold]PROVIDERS[/]"]
         for s in statuses:
-            state = "[green]OK[/]" if s.ready else "[yellow]SETUP[/]"
+            state = r"[green]\[OK][/]" if s.ready else r"[yellow]\[SETUP][/]"
             extra = (
                 f"config: {s.config_path}"
                 if s.ready
-                else f"install: {s.install_hint} (press [c] or [r] Re-check)"
+                else f"install: {s.install_hint} (press \[c] or \[r] Re-check)"
             )
-            provider_lines.append(f"  [{state}] {s.name:6s}  {extra}")
+            provider_lines.append(f"  {state} {s.name:6s}  {extra}")
         self.query_one("#providers", Static).update("\n".join(provider_lines))
 
         self.query_one("#footer-info", Static).update(
