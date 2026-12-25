@@ -8,7 +8,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -21,17 +20,32 @@ MODAL_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app.py"
 APP_NAME = "modserve"
 DEFAULT_SESSION_ID = "current"
 DEFAULT_GPU = "T4"
-DEFAULT_TIMEOUT = "1h"
+DEFAULT_TIMEOUT = "4h"
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_CTX_SIZE = 220000
-DEFAULT_TIMEOUT_SECS = 3600
+from src.providers import parse_ctx_size  # noqa: E402  (re-exported for callers/tests)
+
+DEFAULT_TIMEOUT_SECS = 14400
 DEFAULT_CACHE_TYPE_K = "turbo4"
 DEFAULT_CACHE_TYPE_V = "turbo4"
-GGUF_VRAM_GB_PER_BILLION_PARAMS = 0.75
-GGUF_RUNTIME_OVERHEAD_GB = 2.0
+DEFAULT_BATCH_SIZE = 8192
+DEFAULT_UBATCH_SIZE = 2048
+from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
+    GGUF_RUNTIME_OVERHEAD_GB,
+    GGUF_VRAM_GB_PER_BILLION_PARAMS,
+    KV_CACHE_FACTOR,
+    KV_CACHE_GB_PER_16K,
+    estimate_gguf_vram,
+    estimate_vram_from_file_size,
+    fitting_tiers,
+    sorted_tiers,
+    tier_price,
+)
 OUTPUT_BUFFER_LINES = 5000
 LOG_PARSE_WINDOW = 200
 REMOTE_SYNC_INTERVAL = 30
+EXTEND_SHORTCUT_SECONDS = 1800
+LOW_TIME_WARN_SECONDS = 300
 LOG_PARSE_INTERVAL = 5
 _LOG_PARSE_SHORT_INTERVAL = 2
 _ERROR_CONTEXT_LINES = 10
@@ -50,6 +64,10 @@ _ERROR_PATTERNS: list[tuple[str, str]] = [
     (r"ggml_cuda_error", "CUDA backend error"),
     (r"error:\s+failed to", "Server error"),
 ]
+_RECOVERABLE_SERVER_ERRORS = {
+    "Server process killed (OOM or segfault)",
+    "GPU out of memory (OOM)",
+}
 RENDER_INTERVAL = 0.25
 SUSPEND_GAP_SECONDS = 5
 IDLE_RESET_SECONDS = 60
@@ -70,16 +88,10 @@ AUTH_LOGO = """
   ▝▀▀▀▀▀▀          ▀▀▀▀▀▀▘
 """.strip("\n")
 
-GPU_TIERS = {
-    "T4": {"vram": 16, "cost_per_hour": 0.50, "rank": 1},
-    "L4": {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
-    "A10G": {"vram": 24, "cost_per_hour": 1.20, "rank": 3},
-    "A100": {"vram": 40, "cost_per_hour": 2.50, "rank": 4},
-    "A100-80GB": {"vram": 80, "cost_per_hour": 3.00, "rank": 5},
-    "H100": {"vram": 80, "cost_per_hour": 4.00, "rank": 6},
-}
+from src.providers.modal import MODAL_GPU_TIERS as GPU_TIERS  # noqa: E402  (Modal machines; other providers pass their own tiers)
 
 GPU_CLASS_MAP = {
+    "CPU": "cpu",
     "T4": "t4",
     "L4": "l4",
     "A10G": "a10g",
@@ -111,10 +123,21 @@ class SessionConfig:
     ctx_size: int = DEFAULT_CTX_SIZE
     ctk: str = DEFAULT_CACHE_TYPE_K
     ctv: str = DEFAULT_CACHE_TYPE_V
-    headroom: bool = True
+    batch_size: int = DEFAULT_BATCH_SIZE
+    ubatch_size: int = DEFAULT_UBATCH_SIZE
+    dflash_model: str = ""
+    spec_type: str = "ngram-mod"
+    spec_draft_n_max: int = 7
+    sift: bool = True
+    max_containers: int = 1
+    extra_args: str = ""
+
+    @property
+    def ngl(self) -> int:
+        return 0 if self.gpu_tier == "CPU" else 999
 
     def to_session_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "model_id": self.model_id,
             "hf_token": self.hf_token,
             "api_key": self.api_key,
@@ -127,8 +150,23 @@ class SessionConfig:
             "ctx_size": self.ctx_size,
             "ctk": self.ctk,
             "ctv": self.ctv,
-            "headroom": self.headroom,
+            "batch_size": self.batch_size,
+            "ubatch_size": self.ubatch_size,
+            "dflash_model": self.dflash_model,
+            "spec_type": self.spec_type,
+            "spec_draft_n_max": self.spec_draft_n_max,
+            "ngl": self.ngl,
+            "max_containers": self.max_containers,
+            "sift": self.sift,
+            "cancelled": False,
         }
+        if self.extra_args:
+            payload["extra_args"] = self.extra_args
+        # Engine selection is only recorded when set, so default sessions keep the legacy shape.
+        for key, env in (("engine", "MODSERVE_ENGINE"), ("engine_cmd", "MODSERVE_ENGINE_CMD"), ("engine_health", "MODSERVE_ENGINE_HEALTH")):
+            if os.environ.get(env):
+                payload[key] = os.environ[env]
+        return payload
 
 
 @dataclass
@@ -191,11 +229,19 @@ def parse_port(value: str) -> int:
     return port
 
 
-def parse_ctx_size(value: str) -> int:
-    value = value.strip().lower()
-    if value.endswith("k"):
-        return int(value[:-1]) * 1000
-    return int(value)
+def _default_ctx_size() -> int:
+    from src.providers import get_default_ctx_size, parse_ctx_size
+
+    try:
+        return parse_ctx_size(get_default_ctx_size())
+    except ValueError:
+        return DEFAULT_CTX_SIZE
+
+
+def _default_extra_args() -> str:
+    from src.providers import get_extra_args
+
+    return get_extra_args()
 
 
 def fmt(secs: int) -> str:
@@ -205,11 +251,9 @@ def fmt(secs: int) -> str:
 
 
 def check_modal() -> bool:
-    if not shutil.which("modal"):
-        print("  Modal CLI not found.")
-        print("  Install: pip install modal")
-        return False
-    return True
+    from src.providers import PROVIDERS
+
+    return PROVIDERS["modal"].check_available()
 
 
 def ensure_auth() -> bool:
@@ -266,16 +310,21 @@ def make_url(ws: str, gpu: str, sid: str, suffix: str = "") -> str:
     return f"{base_url}?s={sid}"
 
 
+def dev_app_suffix(suffix: str, sid: str) -> str:
+    return "-".join(part for part in (suffix, sid) if part)
+
+
 def make_api_url(ws: str, gpu: str, sid: str, suffix: str = "", dev: bool = False) -> str:
-    base_url = _modal_domain(ws, gpu, suffix, dev=dev)
+    app_suffix = dev_app_suffix(suffix, sid) if dev else suffix
+    base_url = _modal_domain(ws, gpu, app_suffix, dev=dev)
     api_url = f"{base_url}/v1/chat/completions"
     if dev or sid == DEFAULT_SESSION_ID:
         return api_url
     return f"{api_url}?s={sid}"
 
 
-def make_dev_url(ws: str, gpu: str, _sid: str, suffix: str = "") -> str:
-    return _modal_domain(ws, gpu, suffix, dev=True)
+def make_dev_url(ws: str, gpu: str, sid: str, suffix: str = "") -> str:
+    return _modal_domain(ws, gpu, dev_app_suffix(suffix, sid), dev=True)
 
 
 def get_gguf_file_size(model_id: str, filename: str, hf_token: str = "") -> int | None:
@@ -329,54 +378,68 @@ def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str 
     return result
 
 
-def estimate_vram_from_file_size(file_size_gb: float, ctx_size: int = 16384) -> float:
-    kv_cache_gb = (ctx_size / 16384) * 0.5
-    return file_size_gb + kv_cache_gb + GGUF_RUNTIME_OVERHEAD_GB
+def gpu_tiers_sorted(tiers: dict[str, dict] | None = None) -> list[tuple[str, dict]]:
+    """Tiers of the active provider (default: Modal), smallest/cheapest first."""
+    return sorted_tiers(tiers or GPU_TIERS)
 
 
-def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384) -> str:
+def gpu_tiers_auto(tiers: dict[str, dict] | None = None) -> list[tuple[str, dict]]:
+    """GPU tiers for automatic recommendation (CPU excluded — opt-in via --cpu)."""
+    return sorted_tiers(tiers or GPU_TIERS, include_cpu=False)
+
+
+def best_gpu_for_vram(required_vram: float, tiers: dict[str, dict] | None = None) -> tuple[str, dict] | None:
+    """Smallest tier that fits `required_vram`, or None when the provider has nothing big enough."""
+    fit = fitting_tiers(tiers or GPU_TIERS, required_vram)
+    return fit[0] if fit else None
+
+
+def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> str:
+    """Smallest fitting tier of `tiers`; the largest one when none fits (check_gpu_fit then reports it)."""
     if file_size_gb is not None:
-        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size)
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type)
     elif params_b is not None:
-        required_vram = estimate_gguf_vram(params_b)
+        required_vram = estimate_gguf_vram(params_b, ctx_size)
     else:
         return DEFAULT_GPU
 
-    sorted_gpus = sorted(GPU_TIERS.items(), key=lambda item: item[1]["rank"])
-    for name, info in sorted_gpus:
-        if required_vram <= info["vram"] * 0.85:
-            return name
-    return "H100"
+    fit = best_gpu_for_vram(required_vram, tiers)
+    if fit:
+        return fit[0]
+    return gpu_tiers_auto(tiers)[-1][0]
 
 
-def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384) -> tuple[bool, str, str]:
+def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> tuple[bool, str, str]:
     if params_b is None and file_size_gb is None:
         return True, "", ""
 
-    gpu_info = GPU_TIERS.get(gpu)
+    tiers = tiers or GPU_TIERS
+    gpu_info = tiers.get(gpu)
     if not gpu_info:
         return True, "", ""
 
     if file_size_gb is not None:
-        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size)
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type)
         model_desc = f"{file_size_gb:.1f} GiB file"
     else:
-        required_vram = estimate_gguf_vram(params_b)
+        required_vram = estimate_gguf_vram(params_b, ctx_size)
         model_desc = f"~{params_b}B params"
 
     available_vram = gpu_info["vram"] * 0.85
     if required_vram <= available_vram:
         return True, "", ""
 
-    recommended = recommend_gpu(params_b, file_size_gb, ctx_size)
-    rec_info = GPU_TIERS.get(recommended, gpu_info)
     message = f"  Model {model_desc} needs ~{math.ceil(required_vram)} GB VRAM.\n  {gpu} has only {gpu_info['vram']} GB."
-    suggestion = f"  Suggested: --gpu {recommended} ({rec_info['vram']} GB, ${rec_info['cost_per_hour']:.2f}/h)"
+    fit = best_gpu_for_vram(required_vram, tiers)
+    if fit is None:
+        biggest = gpu_tiers_auto(tiers)[-1]
+        suggestion = (
+            f"  No machine on this provider fits it (largest: {biggest[0]}, {biggest[1]['vram']} GB).\n"
+            "  Try a smaller quant or --ctx-size, or another provider."
+        )
+    else:
+        suggestion = f"  Suggested: --gpu {fit[0]} ({fit[1]['vram']} GB, {tier_price(fit[1])})"
     return False, message, suggestion
-
-
-def estimate_gguf_vram(params_b: float) -> float:
-    return params_b * GGUF_VRAM_GB_PER_BILLION_PARAMS + GGUF_RUNTIME_OVERHEAD_GB
 
 
 def get_idle_seconds() -> float:
@@ -403,14 +466,15 @@ _ALLOWED_ENV_VARS = frozenset({
     "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR",
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV",
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
-    "MODERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_HEADROOM",
+    "MODSERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT", "MODSERVE_IMAGE",
+    "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD", "MODSERVE_ENGINE_HEALTH",
 })
 
 
 def build_modal_env(suffix: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _ALLOWED_ENV_VARS}
     if suffix:
-        env["MODERVE_SUFFIX"] = suffix
+        env["MODSERVE_SUFFIX"] = suffix
     return env
 
 
@@ -433,7 +497,7 @@ def build_modal_target_class(gpu_tier: str) -> str:
 
 
 def build_modal_serve_dev_env(suffix: str, sid: str, gpu_tier: str) -> dict[str, str]:
-    env = build_modal_dev_env(suffix, sid)
+    env = build_modal_dev_env(dev_app_suffix(suffix, sid), sid)
     env["MODSERVE_TARGET_CLASS"] = build_modal_target_class(gpu_tier)
     return env
 
@@ -449,7 +513,15 @@ def build_modal_runtime_env(config: SessionConfig) -> dict[str, str]:
         "MODSERVE_CTX_SIZE": str(config.ctx_size),
         "MODSERVE_CTK": config.ctk,
         "MODSERVE_CTV": config.ctv,
-        "MODSERVE_HEADROOM": "1" if config.headroom else "0",
+        "MODSERVE_EXTRA_ARGS": config.extra_args,
+        "MODSERVE_BATCH_SIZE": str(config.batch_size),
+        "MODSERVE_UBATCH_SIZE": str(config.ubatch_size),
+        "MODSERVE_DFLASH_MODEL": config.dflash_model,
+        "MODSERVE_SPEC_TYPE": config.spec_type,
+        "MODSERVE_SPEC_DRAFT_N_MAX": str(config.spec_draft_n_max),
+        "MODSERVE_NGL": str(config.ngl),
+        "MODSERVE_SIFT": "1" if config.sift else "0",
+        "MODSERVE_SLOT_PATH": "/kv-cache",
     }
 
 
@@ -468,7 +540,13 @@ def session_config_from_record(sid: str, record: dict[str, Any]) -> SessionConfi
         ctx_size=record.get("ctx_size", DEFAULT_CTX_SIZE),
         ctk=record.get("ctk", DEFAULT_CACHE_TYPE_K),
         ctv=record.get("ctv", DEFAULT_CACHE_TYPE_V),
-        headroom=record.get("headroom", True),
+        batch_size=record.get("batch_size", DEFAULT_BATCH_SIZE),
+        ubatch_size=record.get("ubatch_size", DEFAULT_UBATCH_SIZE),
+        dflash_model=record.get("dflash_model", ""),
+        spec_type=record.get("spec_type", "ngram-mod"),
+        spec_draft_n_max=record.get("spec_draft_n_max", 7),
+        sift=record.get("sift", record.get("headroom", True)),
+        extra_args=record.get("extra_args", ""),
     )
 
 
@@ -497,6 +575,13 @@ def get_deploy_config(suffix: str, sid: str = DEFAULT_SESSION_ID) -> SessionConf
             ctx_size=config.ctx_size,
             ctk=config.ctk,
             ctv=config.ctv,
+            batch_size=config.batch_size,
+            ubatch_size=config.ubatch_size,
+            dflash_model=config.dflash_model,
+            spec_type=config.spec_type,
+            spec_draft_n_max=config.spec_draft_n_max,
+            sift=config.sift,
+            extra_args=config.extra_args,
         )
     return config
 
@@ -506,7 +591,8 @@ def build_modal_deploy_env(suffix: str, sid: str = DEFAULT_SESSION_ID) -> dict[s
     if config is None:
         return build_modal_env(suffix)
 
-    env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
+    env = build_modal_dev_env(config.suffix, config.sid)
+    env["MODSERVE_TARGET_CLASS"] = build_modal_target_class(config.gpu_tier)
     env.update(build_modal_runtime_env(config))
     return env
 
@@ -549,13 +635,54 @@ def resolve_model_selection(args: argparse.Namespace) -> ModelSelection:
     return ModelSelection(model_name, gguf_model, gguf_filename)
 
 
-def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384) -> str:
-    if not requested_gpu:
-        return recommend_gpu(params_b, file_size_gb, ctx_size)
+def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, float | None]:
+    """Return the least aggressive cache type that fits `gpu`, or (default, None)."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, kv_cache_types_for_image
 
-    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size)
+    # Most compressed last; only types the active image supports are considered.
+    if image is None:
+        image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
+    allowed = kv_cache_types_for_image(image)
+    ladder = [c for c in ("turbo4", "turbo3", "turbo2") if c in allowed] or [allowed[0]]
+    if file_size_gb is None:
+        return ladder[0], None
+    info = (tiers or GPU_TIERS).get(gpu)
+    if not info:
+        return ladder[0], None
+    for cache in ladder:
+        vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache)
+        if vram <= info["vram"] * 0.85:
+            return cache, vram
+    return ladder[0], None
+
+
+def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, str]:
+    """Resolve the machine from the active provider's `tiers` (default: Modal), cheapest that fits.
+
+    `image` is the Docker image in use ("" for runners without one). Returns (gpu_tier, cache_type).
+    """
+    if not requested_gpu:
+        if file_size_gb is not None:
+            for name, _info in gpu_tiers_auto(tiers):
+                cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image)
+                if cache_vram is not None:
+                    return name, cache
+        gpu = recommend_gpu(params_b, file_size_gb, ctx_size, tiers=tiers)
+        cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size, tiers, image)
+        if tiers is not None and not force:
+            ok, message, suggestion = check_gpu_fit(params_b, gpu, file_size_gb, ctx_size, cache, tiers)
+            if not ok:
+                print()
+                print(message)
+                print(suggestion)
+                print("\n  To bypass: add --force")
+                sys.exit(1)
+        return gpu, cache
+
+    cache, _ = _fit_with_cache(params_b, requested_gpu, file_size_gb, ctx_size, tiers, image)
+    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size, cache, tiers)
     if ok or force:
-        return requested_gpu
+        return requested_gpu, cache
 
     print()
     print(message)
@@ -565,7 +692,18 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
     sys.exit(1)
 
 
-def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int) -> SessionConfig:
+def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int, file_size_gb: float | None = None, image: str | None = None) -> SessionConfig:
+    """`image` is the Docker image in use; pass "" for runners without one (Colab/Kaggle: upstream llama-server)."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, coerce_cache_type
+
+    if image is None:
+        image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
+    for attr in ("cache_type_k", "cache_type_v"):
+        requested = getattr(args, attr)
+        supported = coerce_cache_type(requested, image)
+        if supported != requested:
+            print(f"  KV cache {requested} isn't supported by this image; using {supported}.")
+            setattr(args, attr, supported)
     return SessionConfig(
         sid=resolve_session_id(args.session),
         model_id=selection.model_name,
@@ -578,9 +716,16 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
         gguf_filename=selection.gguf_filename,
         port=port,
         ctx_size=args.ctx_size,
+        extra_args=getattr(args, "extra_args", "") or "",
         ctk=args.cache_type_k,
         ctv=args.cache_type_v,
-        headroom=getattr(args, "headroom", True),
+        batch_size=getattr(args, "batch_size", DEFAULT_BATCH_SIZE),
+        ubatch_size=getattr(args, "ubatch_size", DEFAULT_UBATCH_SIZE),
+        dflash_model=getattr(args, "dflash_model", ""),
+        spec_type=getattr(args, "spec_type", "ngram-mod"),
+        spec_draft_n_max=getattr(args, "spec_draft_n_max", 7),
+        sift=getattr(args, "sift", True),
+        max_containers=1,
     )
 
 
@@ -611,6 +756,95 @@ def extend_session(sid: str, seconds: int = 1800) -> None:
     ext_until = time.time() + seconds
     config["extended_until"] = ext_until
     sessions[sid] = config
+
+
+def extend_session_safe(sid: str, seconds: int = 1800) -> bool:
+    """Extend a session, returning False when the Modal dict is unreachable."""
+    try:
+        extend_session(sid, seconds)
+    except Exception:
+        return False
+    return True
+
+
+def read_single_key(fd: int, timeout: float = 0.1) -> str:
+    """Read one keypress from an already-open tty fd in cbreak mode.
+
+    Returns "" when nothing was pressed within ``timeout``. cbreak (not raw)
+    keeps output processing (OPOST) intact so a concurrent Rich live render
+    does not flicker, unlike toggling setraw on every read.
+    """
+    import select
+    import termios
+
+    try:
+        if not select.select([fd], [], [], timeout)[0]:
+            return ""
+        return os.read(fd, 1).decode("utf-8", "replace")
+    except (OSError, termios.error):
+        return ""
+
+
+def restore_tty() -> None:
+    """Restore the terminal attributes saved by the keyboard listener.
+
+    Idempotent and safe to call multiple times. The listener runs in a daemon
+    thread, which is killed abruptly when the main process exits (e.g. via
+    ``stop_process`` -> ``sys.exit``), so its ``finally`` may never run. The
+    main process must restore the tty itself or the terminal stays in cbreak
+    mode and subsequent output becomes misaligned.
+    """
+    import termios
+
+    state = _tty_state
+    fd = state["fd"]
+    if fd is None:
+        return
+    state["fd"] = None
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, state["old"])
+    except (termios.error, OSError):
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+_tty_state: dict[str, Any] = {"fd": None, "old": None}
+
+
+def keyboard_extend_listener(sid: str, last_extend: list[float]) -> None:
+    """Daemon: on 'x'/'e', extend the session and record the extension time.
+
+    Opens /dev/tty once and keeps it in cbreak mode for the lifetime of the
+    thread. cbreak disables canonical mode (no Enter needed) but preserves
+    output processing, so the Rich dashboard renders cleanly. The saved
+    terminal state is exposed via ``_tty_state`` so the main process can
+    restore it with ``restore_tty()`` if the thread is killed on exit.
+    """
+    import termios
+    import tty
+
+    try:
+        tty_path = os.open("/dev/tty", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        old = termios.tcgetattr(tty_path)
+        try:
+            tty.setcbreak(tty_path)
+            _tty_state["fd"] = tty_path
+            _tty_state["old"] = old
+            while True:
+                key = read_single_key(tty_path)
+                if key in ("x", "e"):
+                    if extend_session_safe(sid, EXTEND_SHORTCUT_SECONDS):
+                        last_extend[0] = time.time()
+        finally:
+            restore_tty()
+    except (termios.error, OSError):
+        pass
 
 
 def request_session_stop(sid: str) -> None:
@@ -707,13 +941,18 @@ def start_modal_serve_process(config: SessionConfig) -> subprocess.Popen[str]:
     cmd = ["modal", "serve", str(MODAL_ROOT)]
     env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
     env.update(build_modal_runtime_env(config))
-    return subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    try:
+        return subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=devnull,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    finally:
+        os.close(devnull)
 
 
 def extract_errors(lines: list[str]) -> list[tuple[str, str]]:
@@ -723,6 +962,10 @@ def extract_errors(lines: list[str]) -> list[tuple[str, str]]:
             if re.search(pattern, stripped):
                 return [(label, stripped)]
     return []
+
+
+def is_recoverable_server_error(label: str) -> bool:
+    return label in _RECOVERABLE_SERVER_ERRORS
 
 
 def error_context(lines: list[str], err_line: str, context_lines: int = _ERROR_CONTEXT_LINES) -> list[str]:
@@ -735,14 +978,15 @@ def error_context(lines: list[str], err_line: str, context_lines: int = _ERROR_C
 
 
 def extract_dashboard_metrics(lines: list[str], previous: DashboardState) -> None:
-    for line in reversed(lines[-LOG_PARSE_WINDOW:]):
-        cache_match = re.search(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%", line)
-        if cache_match:
-            previous.gpu_cache = cache_match.group(1)
+    from src.engines import get_engine
 
-        throughput_match = re.search(r"Avg\s*(?:request|prompt)\s*throughput:\s*([\d.]+)\s*tok/s", line)
-        if throughput_match:
-            previous.throughput = throughput_match.group(1)
+    engine = get_engine()
+    for line in reversed(lines[-LOG_PARSE_WINDOW:]):
+        metrics = engine.parse_metrics(line)
+        if "gpu_cache" in metrics:
+            previous.gpu_cache = metrics["gpu_cache"]
+        if "throughput" in metrics:
+            previous.throughput = metrics["throughput"]
 
         download_match = re.search(r"^\s*(\d+)%\|", line)
         if download_match and previous.download_pct == "?":
@@ -751,7 +995,7 @@ def extract_dashboard_metrics(lines: list[str], previous: DashboardState) -> Non
 
 def extract_modal_dev_base_url(lines: list[str]) -> str | None:
     for line in reversed(lines):
-        match = re.search(r"https://[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(-dev)?\.[A-Za-z-]+\.modal\.direct/?", line)
+        match = re.search(r"https://[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(-dev)\.([A-Za-z-]+\.)?modal\.(direct|run)/?", line)
         if match:
             return match.group(0).rstrip("/")
     return None
@@ -772,12 +1016,16 @@ def make_api_url_from_base(base_url: str, sid: str) -> str:
     return f"{api_url}?s={sid}"
 
 
-def sync_remote_remaining_seconds(sid: str, state: DashboardState, timeout_secs: int, now: float) -> float:
+def sync_remote_remaining_seconds(sid: str, state: DashboardState, timeout_secs: int, now: float) -> float | None:
+    """Return the server-reported remaining seconds, or None when unsynced/unreachable.
+
+    Keeps the dashboard's countdown in sync with the session's actual expiry
+    deadline (which the server extends via `extended_until`).
+    """
     if now - state.last_remote_sync <= REMOTE_SYNC_INTERVAL:
-        return now - state.start
+        return None
 
     state.last_remote_sync = now
-    elapsed = now - state.start
     try:
         import modal as modal_module
 
@@ -785,10 +1033,10 @@ def sync_remote_remaining_seconds(sid: str, state: DashboardState, timeout_secs:
         cached = sessions.get(sid, {})
         remaining = cached.get("remaining_seconds")
         if remaining is not None:
-            elapsed = timeout_secs - remaining
+            return max(0, int(remaining))
     except (OSError, AttributeError, ImportError):
         pass
-    return elapsed
+    return None
 
 
 def maybe_handle_suspend(proc: subprocess.Popen[str], state: DashboardState, ignore_sleep: bool, live: Any = None) -> bool:
@@ -843,7 +1091,11 @@ def build_dashboard_table(url: str, model_name: str, gpu_tier: str, remaining: f
     table.add_row("Model", f"[bold]{model_name}[/]")
     table.add_row("GPU", f"{gpu_tier}  [dim]${state.hourly_cost:.2f}/h[/]")
     table.add_row("Status", "[bold green]Running[/]" if remaining > 0 else "[red]Expired[/]")
-    table.add_row("Remaining", f"[bold]{fmt(int(remaining))}[/]" if remaining > 0 else "[red]0:00:00[/]")
+    if remaining > 0:
+        remaining_style = "[bold yellow]" if remaining <= LOW_TIME_WARN_SECONDS else "[bold]"
+        table.add_row("Remaining", f"{remaining_style}{fmt(int(remaining))}[/]")
+    else:
+        table.add_row("Remaining", "[red]0:00:00[/]")
     table.add_row("Elapsed", f"[dim]{fmt(int(elapsed))}[/]")
     if not ignore_sleep:
         table.add_row("Sleep", "[dim]pause on sleep[/]")
@@ -925,11 +1177,19 @@ def live_dashboard(
     output_buffer: collections.deque[str] = collections.deque(maxlen=OUTPUT_BUFFER_LINES)
     current_url = [url]
     current_api_url = [api_url]
+    last_extend = [0.0]
+    local_deadline = [time.time() + timeout_secs]
     state = DashboardState(
         start=time.time(),
         hourly_cost=GPU_TIERS.get(gpu_tier, {}).get("cost_per_hour", 0),
         last_render=time.time(),
     )
+
+    threading.Thread(target=keyboard_extend_listener, args=(sid, last_extend), daemon=True).start()
+    # The listener runs in a daemon thread that is killed on process exit, so
+    # its finally may never run. Restore the tty from the main process instead.
+    import atexit
+    atexit.register(restore_tty)
 
     def reader() -> None:
         for line in proc.stdout:
@@ -966,11 +1226,18 @@ def live_dashboard(
     gpu_task = gpu_progress.add_task("", total=100)
 
     with Live(refresh_per_second=4, screen=True) as live:
+        low_warned = False
         while proc.poll() is None:
             now = time.time()
-            elapsed = sync_remote_remaining_seconds(sid, state, timeout_secs, now)
-            remaining = max(0, timeout_secs - elapsed)
-            main_progress.update(main_task, completed=elapsed)
+            if last_extend[0] > state.start:
+                local_deadline[0] = max(local_deadline[0], last_extend[0] + EXTEND_SHORTCUT_SECONDS)
+            remote_remaining = sync_remote_remaining_seconds(sid, state, timeout_secs, now)
+            if remote_remaining is not None:
+                local_deadline[0] = max(local_deadline[0], now + remote_remaining)
+            remaining = max(0, int(local_deadline[0] - now))
+            span = local_deadline[0] - state.start
+            elapsed = min(now - state.start, span)
+            main_progress.update(main_task, total=span, completed=elapsed)
 
             try:
                 if maybe_handle_suspend(proc, state, ignore_sleep, live):
@@ -979,6 +1246,13 @@ def live_dashboard(
                 stop_process(str(exc))
 
             state.last_render = now
+
+            if remaining > 0 and remaining <= LOW_TIME_WARN_SECONDS and not low_warned:
+                low_warned = True
+                live.console.print(
+                    f"\n  [bold yellow]⚠ Less than {LOW_TIME_WARN_SECONDS // 60} minutes remaining. "
+                    "Press x to extend +30m.[/]"
+                )
 
             idle_message = maybe_handle_idle(state, ignore_sleep, now)
             if idle_message:
@@ -991,13 +1265,19 @@ def live_dashboard(
                 if errors:
                     label, err_line = errors[0]
                     ctx = error_context(buffered_lines, err_line)
-                    live.stop()
-                    print(f"\n  ✕ Error detected: {label}")
-                    print(f"  {'─' * 50}")
-                    for ctx_line in ctx:
-                        print(f"  {ctx_line}")
-                    print(f"  {'─' * 50}")
-                    stop_process(f"Session stopped: {label}", exit_code=1)
+                    if is_recoverable_server_error(label):
+                        output_buffer.clear()
+                        live.console.print(
+                            f"\n  [bold yellow]⚠ {label}. Waiting for replacement container...[/]"
+                        )
+                    else:
+                        live.stop()
+                        print(f"\n  ✕ Error detected: {label}")
+                        print(f"  {'─' * 50}")
+                        for ctx_line in ctx:
+                            print(f"  {ctx_line}")
+                        print(f"  {'─' * 50}")
+                        stop_process(f"Session stopped: {label}", exit_code=1)
 
                 extract_dashboard_metrics(buffered_lines, state)
                 real_base_url = extract_modal_dev_base_url(buffered_lines)
@@ -1030,7 +1310,7 @@ def live_dashboard(
             )
             grid.add_row(
                 Panel(
-                    Text(f"Ctrl+C to stop | {hint}", style="dim"),
+                    Text(f"[x] extend +30m | Ctrl+C to stop | {hint}", style="dim"),
                     border_style="dim",
                     expand=True,
                 )
@@ -1045,33 +1325,117 @@ def live_dashboard(
     return killed[0]
 
 
-def cmd_auth(args: argparse.Namespace) -> None:
+def _resolve_provider(args: argparse.Namespace):
+    from src.providers import get_provider, resolve_provider_name
+
+    raw = getattr(args, "provider", "") or ""
+    try:
+        name = resolve_provider_name(raw)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    return get_provider(name)
+
+
+def cmd_providers(args: argparse.Namespace) -> None:
     del args
-    print()
-    print(AUTH_LOGO)
-    print()
-    subprocess.run(["modal", "setup"])
+    from rich.console import Console
+    from rich.table import Table
+
+    from src.providers import (
+        PROVIDER_ENV_VAR,
+        get_config_path,
+        get_provider_config_path,
+        list_providers,
+        load_default_provider,
+    )
+
+    default_provider = load_default_provider() or os.environ.get(PROVIDER_ENV_VAR, "") or "(none)"
+    table = Table(title="Supported Providers", expand=True)
+    table.add_column("Aspect", style="bold")
+    providers = list_providers()
+    for p in providers:
+        table.add_column(f"{p.info.display_name} ({p.info.name})")
+
+    table.add_row("Focus", *(p.info.focus for p in providers))
+    table.add_row("Free tier / credits", *(p.info.free_tier for p in providers))
+    table.add_row("Paid plans", *(p.info.paid_plans for p in providers))
+    table.add_row("Idle behavior", *(p.info.idle_behavior for p in providers))
+    table.add_row("GPUs", *(p.info.gpus for p in providers))
+    table.add_row("Credit expiry", *(p.info.credit_expiry for p in providers))
+    table.add_row("deploy", *("yes" if p.info.supports_deploy else "no" for p in providers))
+    table.add_row("extend", *("yes" if p.info.supports_extend else "no" for p in providers))
+    table.add_row("Persistent Volumes", *("yes" if p.info.supports_persistent_volumes else "no" for p in providers))
+    table.add_row("Config file", *(str(get_provider_config_path(p.info.name)) for p in providers))
+
+    Console().print(table)
+    print(f"\n  Default provider: {default_provider} (config: {get_config_path()})")
+    print(f"  Override with: --provider <name>, {PROVIDER_ENV_VAR}=<name>, or `modserve use <name>`")
+
+
+def cmd_use(args: argparse.Namespace) -> None:
+    from src.providers import save_default_provider
+
+    try:
+        path = save_default_provider(args.provider)
+    except ValueError as exc:
+        print(f"  {exc}")
+        sys.exit(1)
+    print(f"  Default provider set to '{args.provider.lower()}' ({path}).")
+
+
+def cmd_usage(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    provider.usage()
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    del args
+    from src.tui import launch_tui
+
+    code = launch_tui()
+    if code != 0:
+        sys.exit(code)
+
+
+def cmd_auth(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.name == "modal":
+        print()
+        print(AUTH_LOGO)
+        print()
+    provider.auth()
 
 
 def cmd_deploy(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.external_runner:
+        provider.deploy()
+        sys.exit(1)
+
     if not ensure_auth():
         sys.exit(1)
 
     selection = resolve_model_selection(args)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
         print(f"  {exc}")
         sys.exit(1)
+    if getattr(args, "cpu", False):
+        requested_gpu = "CPU"
     try:
         timeout_secs = parse_duration(args.timeout)
     except ValueError:
         print(f"  Invalid duration: {args.timeout}")
         sys.exit(1)
     model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
-    gpu_tier = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    gpu_tier, cache_type = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    args.cache_type_k = cache_type
+    args.cache_type_v = cache_type
     port = args.port
-    config = build_session_config(args, selection, timeout_secs, gpu_tier, port)
+    config = build_session_config(args, selection, timeout_secs, gpu_tier, port, model_info.get("file_size_gb"))
     print_run_summary(args, gpu_tier, timeout_secs)
     prompt_for_confirmation(args.yes)
     store_session(config)
@@ -1102,15 +1466,59 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.external_runner:
+        if not provider.ensure_auth():
+            sys.exit(1)
+        selection = resolve_model_selection(args)
+        try:
+            requested_gpu = "CPU" if getattr(args, "cpu", False) else (args.gpu or "")
+            if requested_gpu:
+                requested_gpu = provider.normalize_gpu(requested_gpu)
+        except ValueError as exc:
+            print(f"  {exc}")
+            sys.exit(1)
+        try:
+            timeout_secs = parse_duration(args.timeout)
+        except ValueError:
+            print(f"  Invalid duration: {args.timeout}")
+            sys.exit(1)
+        model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
+        gpu_tier, cache_type = resolve_gpu_tier(
+            requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"),
+            args.ctx_size, tiers=provider.info.gpu_tiers, image="",
+        )
+        args.cache_type_k = cache_type
+        args.cache_type_v = cache_type
+        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image="")
+        print(f"  Provider: {provider.info.display_name} ({provider.info.name})")
+        if provider.info.cost_unit == "cu":
+            cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
+            est_cu = cu_rate * (timeout_secs / 3600)
+            print(f"  GPU:      {gpu_tier} (~{cu_rate:.1f} CUs/h)")
+            print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
+        else:
+            print(f"  GPU:      {gpu_tier} (free quota)")
+            print(f"  Duration: {args.timeout} (spends up to {timeout_secs / 3600:g}h of the weekly quota)")
+        print()
+        prompt_for_confirmation(args.yes)
+        code = provider.run(config, keep_alive=args.keep_alive)
+        if code != 0:
+            sys.exit(code)
+        return
+
     if not ensure_auth():
         sys.exit(1)
 
     selection = resolve_model_selection(args)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
         print(f"  {exc}")
         sys.exit(1)
+    if getattr(args, "cpu", False):
+        requested_gpu = "CPU"
     args.ignore_sleep = args.ignore_sleep or args.keep_alive
     try:
         timeout_secs = parse_duration(args.timeout)
@@ -1119,8 +1527,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
     port = args.port
     model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
-    gpu_tier = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
-    config = build_session_config(args, selection, timeout_secs, gpu_tier, port)
+    gpu_tier, cache_type = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    args.cache_type_k = cache_type
+    args.cache_type_v = cache_type
+    config = build_session_config(args, selection, timeout_secs, gpu_tier, port, model_info.get("file_size_gb"))
     gpu_info = print_run_summary(args, gpu_tier, timeout_secs)
     prompt_for_confirmation(args.yes)
     store_session(config)
@@ -1134,6 +1544,10 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     try:
         proc = start_modal_serve_process(config)
+    except BaseException:
+        delete_session_unless_cancelled(config.sid)
+        raise
+    try:
         live_dashboard(
             config.sid,
             config.timeout_secs,
@@ -1162,8 +1576,7 @@ def session_url_from_record(sid: str, record: dict[str, Any]) -> str:
     )
 
 
-def cmd_ps(args: argparse.Namespace) -> None:
-    del args
+def cmd_ps_modal() -> None:
     if not ensure_auth():
         sys.exit(1)
 
@@ -1184,11 +1597,10 @@ def cmd_ps(args: argparse.Namespace) -> None:
         print(f"  {str(sid):20s}  {str(model):40s}  {str(gpu):6s}  llamacpp  {str(timeout)+'s':8s}  {url}  {tag}")
 
 
-def cmd_cancel(args: argparse.Namespace) -> None:
+def cancel_modal_session(sid: str) -> None:
     if not ensure_auth():
         sys.exit(1)
 
-    sid = resolve_session_id(args.session)
     sessions = get_sessions()
     config = sessions.get(sid)
     if not config:
@@ -1199,13 +1611,12 @@ def cmd_cancel(args: argparse.Namespace) -> None:
     print(f"  Session '{sid}' cancelled.")
 
 
-def cmd_open(args: argparse.Namespace) -> None:
+def open_modal_session(sid: str) -> None:
     if not ensure_auth():
         sys.exit(1)
 
     import webbrowser
 
-    sid = resolve_session_id(args.session)
     sessions = get_sessions()
     record = sessions.get(sid)
     if not record:
@@ -1216,7 +1627,29 @@ def cmd_open(args: argparse.Namespace) -> None:
     print(f"  Opened: {url}")
 
 
+def cmd_ps(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    provider.ps()
+
+
+def cmd_cancel(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    sid = resolve_session_id(args.session)
+    provider.cancel(sid)
+
+
+def cmd_open(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    sid = resolve_session_id(args.session)
+    provider.open(sid)
+
+
 def cmd_extend(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.external_runner:
+        provider.extend()
+        sys.exit(1)
+
     if not ensure_auth():
         sys.exit(1)
 
@@ -1231,79 +1664,195 @@ def cmd_extend(args: argparse.Namespace) -> None:
     print(f"  Session '{sid}' extended by {args.time}.")
 
 
+def _provider_choices() -> tuple[str, ...]:
+    from src.providers import PROVIDERS
+
+    return tuple(PROVIDERS.keys())
+
+
+def _add_provider_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--provider",
+        choices=_provider_choices(),
+        default="",
+        help="Compute provider (or set MODSERVE_PROVIDER / run `modserve use <provider>`)",
+    )
+
+
+def _apply_engine(args: argparse.Namespace) -> None:
+    """Precedence: --engine/--engine-cmd > env > config (`engine`, `engine_cmd`, `engine_health`)."""
+    from src.engines import ENGINES
+    from src.providers import load_config
+
+    cfg = load_config()
+    name = getattr(args, "engine", "") or os.environ.get("MODSERVE_ENGINE") or cfg.get("engine", "")
+    if name and name not in ENGINES:
+        print(f"  Unknown engine '{name}'. Available: {', '.join(ENGINES)}", file=sys.stderr)
+        sys.exit(2)
+    if not name:
+        from src.providers import engine_for_image
+
+        image = getattr(args, "image", "") or os.environ.get("MODSERVE_IMAGE", "") or str(cfg.get("docker_image", ""))
+        name = engine_for_image(image, default="") if image else ""
+    if name:
+        os.environ["MODSERVE_ENGINE"] = name
+    cmd = getattr(args, "engine_cmd", "") or os.environ.get("MODSERVE_ENGINE_CMD") or cfg.get("engine_cmd", "")
+    if cmd:
+        os.environ["MODSERVE_ENGINE_CMD"] = cmd
+    health = os.environ.get("MODSERVE_ENGINE_HEALTH") or cfg.get("engine_health", "")
+    if health:
+        os.environ["MODSERVE_ENGINE_HEALTH"] = health
+
+
+def _device(args: argparse.Namespace) -> str:
+    """"cpu" when the run asks for the CPU machine (--cpu or --gpu CPU)."""
+    return "cpu" if getattr(args, "cpu", False) or str(getattr(args, "gpu", "") or "").upper() == "CPU" else "gpu"
+
+
+def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str = "", device: str = "gpu") -> None:
+    """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default.
+
+    The chosen value may be "auto", which is resolved against `model_name`.
+    """
+    from src.providers import DEFAULT_DOCKER_IMAGE, resolve_docker_image
+
+    choice = cli_image or os.environ.get("MODSERVE_IMAGE", "")
+    engine = os.environ.get("MODSERVE_ENGINE") or "llamacpp"
+    image = resolve_docker_image(model_name, choice, gguf_filename, engine, device)
+    if device == "cpu":
+        from src.providers import image_warnings
+
+        for note in image_warnings(model_name, gguf_filename, device, image):
+            print(f"  ⚠ {note}")
+    if cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE:
+        os.environ["MODSERVE_IMAGE"] = image
+
+
+_ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"
+_ENGINE_CMD_HELP = "Custom engine start command template; placeholders: {model} {port} {ctx_size} {api_key}"
+_IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; non-turbo images need --cache-type-k q8_0)"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Deploy any Hugging Face GGUF model as a private OpenAI-compatible API on Modal.",
+        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab, Kaggle).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s run --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
-  %(prog)s run --gguf-model Qwen/Qwen2.5-7B-Instruct-GGUF:qwen2.5-7b-instruct-q4_k_m.gguf --timeout 2h
-  %(prog)s run --gguf-model unsloth/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-Q2_K_XL.gguf --timeout 2h
-  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --cache-type-k turbo4 --cache-type-v turbo4
-  %(prog)s run --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 2h --keep-alive
-  %(prog)s deploy --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
+  %(prog)s providers
+  %(prog)s use modal
+  %(prog)s run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
+  %(prog)s run --provider colab --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
+  %(prog)s run --provider kaggle --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
+  %(prog)s deploy --provider modal --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
+  %(prog)s usage --provider colab
 
-First time? Run:  %(prog)s auth
+First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
 """,
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("auth", help="Authenticate with Modal (opens browser)").set_defaults(func=cmd_auth)
+    sub.add_parser("providers", help="Compare supported providers and show default").set_defaults(func=cmd_providers)
 
-    deploy_parser = sub.add_parser("deploy", help="Deploy the Modal app as a persistent web endpoint")
+    use_parser = sub.add_parser("use", help="Save the default compute provider")
+    use_parser.add_argument("provider", choices=_provider_choices(), help="Provider name")
+    use_parser.set_defaults(func=cmd_use)
+
+    usage_parser = sub.add_parser("usage", help="Show provider quota/compute-unit usage")
+    _add_provider_arg(usage_parser)
+    usage_parser.set_defaults(func=cmd_usage)
+
+    sub.add_parser("ui", help="Launch interactive TUI (requires `textual`)").set_defaults(func=cmd_ui)
+
+    auth_parser = sub.add_parser("auth", help="Authenticate with the selected provider")
+    _add_provider_arg(auth_parser)
+    auth_parser.set_defaults(func=cmd_auth)
+
+    deploy_parser = sub.add_parser("deploy", help="Deploy as a persistent web endpoint (Modal)")
+    _add_provider_arg(deploy_parser)
     deploy_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
-    deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help="Duration: 30m, 1h, 2h, 1d (default: 1h)")
+    deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     deploy_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
+    deploy_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
+    deploy_parser.add_argument("--image", default="", help=_IMAGE_HELP)
+    deploy_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
+    deploy_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
     deploy_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
     deploy_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
     deploy_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
     deploy_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
     deploy_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
+    deploy_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
     deploy_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
     deploy_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
+    deploy_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
+    deploy_parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
+    deploy_parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
+    deploy_parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (use draft-dflash with --dflash-model)")
+    deploy_parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
     deploy_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     deploy_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
-    deploy_parser.add_argument("--no-headroom", dest="headroom", action="store_false", help="Disable Headroom context compression (default: enabled)")
+    deploy_parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
+    deploy_parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
+    deploy_parser.set_defaults(sift=True)
     deploy_parser.set_defaults(func=cmd_deploy)
 
     run_parser = sub.add_parser("run", help="Start an inference session")
+    _add_provider_arg(run_parser)
     run_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
-    run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help="Duration: 30m, 1h, 2h, 1d (default: 1h)")
+    run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
     run_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
+    run_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
+    run_parser.add_argument("--image", default="", help=_IMAGE_HELP)
+    run_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
+    run_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
     run_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
     run_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
     run_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
     run_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
     run_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
+    run_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
     run_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
     run_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
+    run_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
+    run_parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
+    run_parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
+    run_parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (use draft-dflash with --dflash-model)")
+    run_parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
     run_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     run_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
     run_parser.add_argument("--ignore-sleep", action="store_true", help="Ignore system sleep/idle — keep session alive")
-    run_parser.add_argument("--no-headroom", dest="headroom", action="store_false", help="Disable Headroom context compression (default: enabled)")
+    run_parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
+    run_parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
+    run_parser.set_defaults(sift=True)
     run_parser.set_defaults(func=cmd_run)
 
-    sub.add_parser("ps", help="List active sessions").set_defaults(func=cmd_ps)
+    ps_parser = sub.add_parser("ps", help="List active sessions")
+    _add_provider_arg(ps_parser)
+    ps_parser.set_defaults(func=cmd_ps)
 
     cancel_parser = sub.add_parser("cancel", help="Cancel a running session")
+    _add_provider_arg(cancel_parser)
     cancel_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     cancel_parser.set_defaults(func=cmd_cancel)
 
     open_parser = sub.add_parser("open", help="Open session URL in browser")
+    _add_provider_arg(open_parser)
     open_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     open_parser.set_defaults(func=cmd_open)
 
-    extend_parser = sub.add_parser("extend", help="Extend a running session by N minutes")
+    extend_parser = sub.add_parser("extend", help="Extend a running session by N minutes (Modal)")
+    _add_provider_arg(extend_parser)
     extend_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
     extend_parser.add_argument("--time", "-t", default="30m", help="Duration to extend: 30m, 1h, 2h (default: 30m)")
     extend_parser.set_defaults(func=cmd_extend)
 
     args = parser.parse_args()
+    _apply_engine(args)
     args.func(args)
 
 

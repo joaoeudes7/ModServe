@@ -1,8 +1,14 @@
+import os
 import pathlib
+import re
+import shlex
+from typing import Any
 
 import modal
 
-LLAMACPP_TURBOQUANT_IMAGE = "vito974/llama-cpp-turboquant:server-cuda12"
+from src.providers import AUTO_DOCKER_IMAGE, DEFAULT_DOCKER_IMAGE, DOCKER_IMAGE_PRESETS, image_preset_for
+
+DEFAULT_ENGINE = "llamacpp"
 
 
 def _bundle_src(img: modal.Image) -> modal.Image:
@@ -13,21 +19,81 @@ def _bundle_src(img: modal.Image) -> modal.Image:
     )
 
 
-class LlamaCppEngine:
-    name = "llamacpp"
+def _runtime_image(base_image: str) -> modal.Image:
+    """Base engine image + the Python runtime modserve's proxy needs."""
+    return _bundle_src(
+        modal.Image.from_registry(base_image, add_python="3.12")
+        .entrypoint([])
+        .apt_install("git")
+        .pip_install(
+            "huggingface-hub", "hf-xet", "httpx", "starlette",
+            "context-sift @ git+https://github.com/joaoeudes7/compact_llm_summary.git",
+        )
+        .env({
+            "HF_XET_ENABLE": "1",
+            "HF_HUB_ENABLE_XET": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HUB_DOWNLOAD_TIMEOUT": "120",
+        })
+    )
+
+
+class Engine:
+    """An inference server that exposes an OpenAI-compatible API.
+
+    Subclasses declare *capabilities*; the CLI, TUI and runtime only use the
+    features an engine supports (KV cache types, KV slot persistence, ...).
+    """
+
+    name = ""
+    label = ""
+    health_path = "/health"
+    model_format = ""  # HF library tag of supported weights ("gguf"); "" = any text-generation model
+    supports_kv_slots = False
+    supports_speculative = False
+    kv_cache_types: tuple[str, ...] = ()  # empty -> hide KV cache options
+    image_presets: tuple[tuple[str, str], ...] = ()  # (label, image)
+
+    @property
+    def default_image(self) -> str:
+        return next((img for _, img in self.image_presets if img != AUTO_DOCKER_IMAGE), "")
 
     def image(self) -> modal.Image:
-        return _bundle_src(
-            modal.Image.from_registry(LLAMACPP_TURBOQUANT_IMAGE, add_python="3.12")
-            .entrypoint([])
-            .pip_install("huggingface-hub", "hf-xet", "httpx", "headroom-ai", "starlette")
-            .env({
-                "HF_XET_ENABLE": "1",
-                "HF_HUB_ENABLE_XET": "1",
-                "HF_XET_HIGH_PERFORMANCE": "1",
-                "HF_HUB_DOWNLOAD_TIMEOUT": "120",
-            })
-        )
+        ref = os.environ.get("MODSERVE_IMAGE") or self.default_image
+        if not ref:
+            raise RuntimeError(f"Engine '{self.name}' needs a Docker image (--image or Settings).")
+        return _runtime_image(ref)
+
+    def serve_cmd(self, model: str, api_key: str = "", port: int = 8080, ctx_size: int = 65536, **options: Any) -> list[str]:
+        raise NotImplementedError
+
+    _CACHE_RE = re.compile(r"GPU\s*KV\s*cache\s*usage:\s*([\d.]+)%")
+    _THROUGHPUT_RE = re.compile(r"Avg\s*(?:request|prompt)\s*throughput:\s*([\d.]+)\s*tok/s")
+
+    def parse_metrics(self, line: str) -> dict[str, str]:
+        """Extract dashboard metrics ('gpu_cache', 'throughput') from a log line.
+
+        The default matches the common llama.cpp/vLLM log formats; override per engine.
+        """
+        found: dict[str, str] = {}
+        if m := self._CACHE_RE.search(line):
+            found["gpu_cache"] = m.group(1)
+        if m := self._THROUGHPUT_RE.search(line):
+            found["throughput"] = m.group(1)
+        return found
+
+
+class LlamaCppEngine(Engine):
+    name = "llamacpp"
+    label = "llama.cpp (llama-server)"
+    model_format = "gguf"
+    supports_kv_slots = True
+    supports_speculative = True
+    kv_cache_types = ("turbo4", "turbo3", "turbo2", "q8_0", "q4_0", "f16")
+    image_presets = tuple(DOCKER_IMAGE_PRESETS)
+
+    def image(self) -> modal.Image:
+        return _runtime_image(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
 
     def serve_cmd(
         self,
@@ -37,30 +103,103 @@ class LlamaCppEngine:
         ctx_size: int = 65536,
         ctk: str = "turbo4",
         ctv: str = "turbo4",
+        batch_size: int = 8192,
+        ubatch_size: int = 2048,
+        ngl: int = 999,
+        slot_save_path: str = "",
+        dflash_model: str = "",
+        spec_type: str = "ngram-mod",
+        spec_draft_n_max: int = 7,
+        extra_args: str = "",
     ) -> list[str]:
         _is_local = model.startswith(("/", ".", "~"))
+        preset = image_preset_for(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
         cmd = [
-            "/app/llama-server",
+            preset.binary if preset else "/app/llama-server",
             "--host", "0.0.0.0",
             "--port", str(port),
-            "--n-gpu-layers", "999",
+            "--n-gpu-layers", str(ngl),
             "--ctx-size", str(ctx_size),
+            "--batch-size", str(batch_size),
+            "--ubatch-size", str(ubatch_size),
             "--cache-type-k", ctk,
             "--cache-type-v", ctv,
             "--flash-attn", "on",
+            "--cache-prompt",
+            "--cache-reuse", "256",
+            "--cache-ram", "1024",
+            "--cache-idle-slots",
+            "--kv-unified",
             "--no-mmap",
             "--mlock",
-            "--cache-ram", "0",
         ]
+        if slot_save_path:
+            cmd += ["--slot-save-path", slot_save_path]
         if _is_local or model.startswith("hf://"):
             cmd += ["--model", model]
         else:
             cmd += ["-hf", model]
+        if dflash_model:
+            cmd += ["-hfd", dflash_model, "--spec-draft-n-max", str(spec_draft_n_max)]
+        cmd += ["--spec-type", spec_type]
         if api_key:
             cmd += ["--api-key", api_key]
-        return cmd
+        cmd = _drop_flags(cmd, preset.drop_flags if preset else ())
+        return [*cmd, *shlex.split(extra_args)] if extra_args.strip() else cmd
 
 
-ENGINES: dict[str, LlamaCppEngine] = {
+def _drop_flags(cmd: list[str], flags: tuple[str, ...]) -> list[str]:
+    """Remove unsupported flags (and their value when the next token isn't a flag)."""
+    out: list[str] = []
+    skip_value = False
+    for i, arg in enumerate(cmd):
+        if skip_value:
+            skip_value = False
+            continue
+        if arg in flags:
+            skip_value = i + 1 < len(cmd) and not cmd[i + 1].startswith("-")
+            continue
+        out.append(arg)
+    return out
+
+
+class CustomEngine(Engine):
+    """Any OpenAI-compatible server image, started from a user command template.
+
+    Placeholders: {model} {port} {ctx_size} {api_key}.
+    """
+
+    name = "custom"
+    label = "Custom (OpenAI-compatible)"
+
+    def __init__(self, cmd: str = "", health_path: str = "") -> None:
+        self.cmd = cmd or os.environ.get("MODSERVE_ENGINE_CMD", "")
+        self.health_path = health_path or os.environ.get("MODSERVE_ENGINE_HEALTH", "") or "/health"
+
+    def serve_cmd(self, model: str, api_key: str = "", port: int = 8080, ctx_size: int = 65536, **options: Any) -> list[str]:
+        if not self.cmd:
+            raise RuntimeError("Custom engine needs a command template (--engine-cmd or Settings).")
+        # Substitute per token (no str.format): braces in the template and spaces/quotes
+        # in values cannot break the argv.
+        values = {"{model}": model, "{port}": str(port), "{ctx_size}": str(ctx_size), "{api_key}": api_key}
+        argv = []
+        for token in shlex.split(self.cmd):
+            for placeholder, value in values.items():
+                token = token.replace(placeholder, value)
+            argv.append(token)
+        extra = options.get("extra_args", "")
+        return [*argv, *shlex.split(extra)] if extra.strip() else argv
+
+
+ENGINES: dict[str, Engine] = {
     "llamacpp": LlamaCppEngine(),
+    "custom": CustomEngine(),
 }
+
+
+def get_engine(name: str = "", *, cmd: str = "", health_path: str = "") -> Engine:
+    """Resolve an engine by name (falls back to llama.cpp); `custom` takes its options here."""
+    name = name or os.environ.get("MODSERVE_ENGINE", "") or DEFAULT_ENGINE
+    if name == "custom":
+        return CustomEngine(cmd, health_path)
+    return ENGINES.get(name, ENGINES[DEFAULT_ENGINE])

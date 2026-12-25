@@ -1,7 +1,5 @@
 import sys
 
-import pytest
-
 import src.cli as cli
 from src.cli import SessionConfig, check_modal, ensure_auth, estimate_model_params, request_session_stop
 
@@ -88,7 +86,7 @@ class TestSmallCliFlows:
         sessions = {"blue": {"model_id": "org/model"}}
         monkeypatch.setattr(cli, "get_sessions", lambda: sessions)
 
-        cli.cmd_cancel(type("Args", (), {"session": "blue"})())
+        cli.cmd_cancel(type("Args", (), {"session": "blue", "provider": "modal"})())
 
         assert sessions["blue"]["cancelled"] is True
         assert "cancelled" in capsys.readouterr().out
@@ -97,7 +95,7 @@ class TestSmallCliFlows:
         monkeypatch.setattr(cli, "ensure_auth", lambda: True)
         monkeypatch.setattr(cli, "get_sessions", lambda: {})
 
-        cli.cmd_cancel(type("Args", (), {"session": "missing"})())
+        cli.cmd_cancel(type("Args", (), {"session": "missing", "provider": "modal"})())
 
         assert "not found" in capsys.readouterr().out
 
@@ -110,7 +108,7 @@ class TestSmallCliFlows:
         fake_webbrowser = type("FakeWebbrowser", (), {"open": lambda self, url: opened.setdefault("url", url)})()
         monkeypatch.setitem(sys.modules, "webbrowser", fake_webbrowser)
 
-        cli.cmd_open(type("Args", (), {"session": "blue"})())
+        cli.cmd_open(type("Args", (), {"session": "blue", "provider": "modal"})())
 
         assert opened["url"] == "https://team-space--llm-prod-l4.us-east.modal.direct?s=blue"
         assert "Opened:" in capsys.readouterr().out
@@ -123,10 +121,45 @@ class TestSmallCliFlows:
         fake_webbrowser = type("FakeWebbrowser", (), {"open": lambda self, url: opened.setdefault("url", url)})()
         monkeypatch.setitem(sys.modules, "webbrowser", fake_webbrowser)
 
-        cli.cmd_open(type("Args", (), {"session": "missing"})())
+        cli.cmd_open(type("Args", (), {"session": "missing", "provider": "modal"})())
 
         assert opened == {}
         assert "not found" in capsys.readouterr().out
+
+    def test_extend_session_safe_sets_extended_until(self, monkeypatch):
+        sessions = {"blue": {"model_id": "org/model", "timeout": 3600}}
+        monkeypatch.setattr(cli, "get_sessions", lambda: sessions)
+
+        ok = cli.extend_session_safe("blue", 1800)
+
+        assert ok is True
+        assert sessions["blue"]["extended_until"] > 0
+
+    def test_extend_session_safe_reports_failure(self, monkeypatch):
+        def boom():
+            raise RuntimeError("modal unreachable")
+
+        monkeypatch.setattr(cli, "get_sessions", boom)
+
+        assert cli.extend_session_safe("blue", 1800) is False
+
+    def test_dashboard_remaining_warns_under_five_minutes(self):
+        state = cli.DashboardState(start=0.0, hourly_cost=0.5, last_render=0.0)
+        panel = cli.build_dashboard_table(
+            "http://u", "org/model", "T4", remaining=240, elapsed=3360, state=state, ignore_sleep=False
+        )
+        labels = panel.renderable.columns[0]._cells
+        values = panel.renderable.columns[1]._cells
+        assert values[labels.index("Remaining")] == "[bold yellow]00:04:00[/]"
+
+    def test_dashboard_remaining_plain_above_five_minutes(self):
+        state = cli.DashboardState(start=0.0, hourly_cost=0.5, last_render=0.0)
+        panel = cli.build_dashboard_table(
+            "http://u", "org/model", "T4", remaining=600, elapsed=3000, state=state, ignore_sleep=False
+        )
+        labels = panel.renderable.columns[0]._cells
+        values = panel.renderable.columns[1]._cells
+        assert values[labels.index("Remaining")] == "[bold]00:10:00[/]"
 
     def test_estimate_invalid_json(self, monkeypatch, tmp_path):
         import huggingface_hub
@@ -183,7 +216,7 @@ class TestSmallCliFlows:
             cli,
             "build_modal_serve_dev_env",
             lambda suffix, sid, gpu_tier: {
-                "MODERVE_SUFFIX": suffix,
+                "MODSERVE_SUFFIX": suffix,
                 "MODSERVE_SESSION": sid,
                 "MODSERVE_TARGET_CLASS": gpu_tier.lower(),
             } if suffix else {
@@ -226,7 +259,7 @@ class TestSmallCliFlows:
             f"{cli.MODAL_ROOT}",
         ]
         assert captured["kwargs"]["env"] == {
-            "MODERVE_SUFFIX": "prod",
+            "MODSERVE_SUFFIX": "prod",
             "MODSERVE_SESSION": "blue",
             "MODSERVE_TARGET_CLASS": "t4",
             "MODSERVE_MODEL_ID": "org/model",
@@ -244,7 +277,7 @@ class TestSmallCliFlows:
 
         env = cli.build_modal_deploy_env("prod")
 
-        assert env["MODERVE_SUFFIX"] == "prod"
+        assert env["MODSERVE_SUFFIX"] == "prod"
         assert "MODSERVE_TARGET_CLASS" not in env
         assert "MODSERVE_MODEL_ID" not in env
 
@@ -266,7 +299,7 @@ class TestSmallCliFlows:
 
         env = cli.build_modal_deploy_env("prod")
 
-        assert env["MODERVE_SUFFIX"] == "prod"
+        assert env["MODSERVE_SUFFIX"] == "prod"
         assert env["MODSERVE_SESSION"] == "current"
         assert env["MODSERVE_TARGET_CLASS"] == "l4"
         assert env["MODSERVE_MODEL_ID"] == "org/model"
