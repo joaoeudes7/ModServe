@@ -171,6 +171,48 @@ class PickerScreen(Screen[None]):
         self.app.push_screen(SessionScreen(self.provider_name, cur))
 
 
+class CommandOutputScreen(Screen[None]):
+    """Read-only output screen for quick slash commands (/ps, /usage)."""
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+
+    def __init__(self, title: str, argv: list[str]) -> None:
+        super().__init__()
+        self._title = title
+        self._argv = argv
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=False)
+        yield Vertical(
+            Static(f"[bold]{self._title}[/]   [dim]Esc back[/]"),
+            Log(id="cmd-log", highlight=False),
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            result = subprocess.run(
+                self._argv,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            output = (result.stdout or "") + (result.stderr or "")
+            if not output.strip():
+                output = f"(no output, exit code {result.returncode})"
+            self.app.call_from_thread(self._write, output)
+        except Exception as exc:
+            self.app.call_from_thread(self._write, f"[error: {exc}]")
+
+    def _write(self, text: str) -> None:
+        log = self.query_one("#cmd-log", Log)
+        for line in text.splitlines():
+            log.write_line(line)
+
+
 class SessionScreen(Screen[None]):
     """Live session output viewer streaming the CLI subprocess."""
 
@@ -285,7 +327,7 @@ class ModserveApp(App[None]):
             Static("", id="presets"),
             Static("", id="providers"),
             Static("", id="footer-info"),
-            Input(placeholder="/run  /provider colab  /settings  /connect colab  /quit", id="cmd-input"),
+            Input(placeholder="/run  /provider colab  /settings  /ps  /usage  /connect  /quit", id="cmd-input"),
         )
         yield Footer()
 
@@ -349,6 +391,20 @@ class ModserveApp(App[None]):
             self._render_view()
             if not get_provider_status(arg).ready:
                 self.action_connect_missing()
+        elif cmd == "ps":
+            self.push_screen(
+                CommandOutputScreen(
+                    f"SESSIONS ({self.active_provider})",
+                    [sys.executable, "-m", "src.cli", "ps", "--provider", self.active_provider],
+                )
+            )
+        elif cmd == "usage":
+            self.push_screen(
+                CommandOutputScreen(
+                    f"USAGE ({self.active_provider})",
+                    [sys.executable, "-m", "src.cli", "usage", "--provider", self.active_provider],
+                )
+            )
         elif cmd == "connect":
             self.action_connect_missing()
         elif cmd:
