@@ -94,6 +94,50 @@ class TestTuiState:
         assert state.get_hf_token() == ""
         assert "hf_token" not in json.loads(cfg_path.read_text(encoding="utf-8"))
 
+    def test_parse_params_b(self):
+        assert state.parse_params_b("Qwen/Qwen3.5-4B-GGUF") == 4.0
+        assert state.parse_params_b("unsloth/GLM-4.7-32B-Instruct-GGUF") == 32.0
+        assert state.parse_params_b("org/Llama-70B-GGUF") == 70.0
+        assert state.parse_params_b("org/no-size-gguf") is None
+
+    def test_gpu_for_params_b(self):
+        assert state.gpu_for_params_b(4.0) == "T4"
+        assert state.gpu_for_params_b(14.0) == "T4"
+        assert state.gpu_for_params_b(24.0) == "L4"
+        assert state.gpu_for_params_b(32.0) == "A100"
+        assert state.gpu_for_params_b(56.0) == "A100-80GB"
+
+    def test_fetch_trending_gguf_presets_filters_over_60b(self, monkeypatch):
+        class FakeModel:
+            def __init__(self, mid: str):
+                self.id = mid
+
+        class FakeApi:
+            def __init__(self, token=None):
+                del token
+
+            def list_models(self, **kwargs):
+                del kwargs
+                return [
+                    FakeModel("org/big-70B-GGUF"),
+                    FakeModel("org/small-4B-GGUF"),
+                    FakeModel("org/unknown-GGUF"),
+                    FakeModel("org/mid-32B-GGUF"),
+                    FakeModel("org/small-4B-GGUF"),
+                ]
+
+        import huggingface_hub
+
+        monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        presets = state.fetch_trending_gguf_presets(max_params_b=60.0, limit=5)
+        assert [p["model_id"] for p in presets] == [
+            "org/small-4B-GGUF",
+            "org/mid-32B-GGUF",
+        ]
+        assert presets[0]["gpu"] == "T4"
+        assert presets[1]["gpu"] == "A100"
+
 
 class TestTuiAppMount:
     def test_app_mounts_and_toggles_provider(self, monkeypatch, tmp_path):

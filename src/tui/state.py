@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from typing import Any
@@ -215,17 +216,85 @@ def build_run_argv(
     return cmd
 
 
+_PARAMS_B_RE = re.compile(r"(?:^|[-_/])(\d+(?:\.\d+)?)\s*[bB](?:$|[-_/])")
+
+
+def parse_params_b(model_id: str) -> float | None:
+    """Extract parameter count in billions from a Hugging Face repo id (e.g. '7B' -> 7.0)."""
+    match = _PARAMS_B_RE.search(model_id)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def gpu_for_params_b(params_b: float | None) -> str:
+    """Pick a conservative default GPU tier for a model's parameter count."""
+    if params_b is None or params_b <= 14:
+        return "T4"
+    if params_b <= 24:
+        return "L4"
+    if params_b <= 40:
+        return "A100"
+    return "A100-80GB"
+
+
+def fetch_trending_gguf_presets(
+    max_params_b: float = 60.0,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Fetch trending Hugging Face GGUF models up to `max_params_b` billions of params."""
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=get_hf_token() or None)
+        models = api.list_models(
+            filter="gguf",
+            sort="trending_score",
+            direction=-1,
+            limit=max(limit * 6, 30),
+        )
+    except Exception:
+        return []
+
+    presets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in models:
+        model_id = getattr(m, "id", "") or ""
+        if not model_id or model_id in seen:
+            continue
+        params_b = parse_params_b(model_id)
+        if params_b is None or params_b > max_params_b:
+            continue
+        seen.add(model_id)
+        presets.append({
+            "model_id": model_id,
+            "gpu": gpu_for_params_b(params_b),
+            "timeout": DEFAULT_PRESET_TIMEOUT,
+            "cache": DEFAULT_PRESET_CACHE,
+            "params_b": params_b,
+        })
+        if len(presets) >= limit:
+            break
+    return presets
+
+
 __all__ = [
     "ProviderStatus",
     "build_run_argv",
     "estimate_preset_cost",
+    "fetch_trending_gguf_presets",
     "get_active_provider_name",
     "get_all_provider_statuses",
     "get_config_path",
     "get_hf_token",
     "get_presets",
     "get_provider_status",
+    "gpu_for_params_b",
     "load_provider_config",
+    "parse_params_b",
     "parse_slash_command",
     "redact_argv",
     "save_global_settings",

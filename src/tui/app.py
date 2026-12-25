@@ -17,6 +17,7 @@ from src.providers import PROVIDERS
 from .state import (
     build_run_argv,
     estimate_preset_cost,
+    fetch_trending_gguf_presets,
     get_active_provider_name,
     get_all_provider_statuses,
     get_config_path,
@@ -313,6 +314,7 @@ class ModserveApp(App[None]):
         Binding("m", "open_picker", "Model"),
         Binding("s", "open_settings", "Settings"),
         Binding("c", "connect_missing", "Connect"),
+        Binding("t", "load_trending", "Trending"),
         Binding("r", "refresh_status", "Re-check"),
         Binding("/", "focus_command", "Command"),
     ]
@@ -328,7 +330,7 @@ class ModserveApp(App[None]):
             Static("", id="presets"),
             Static("", id="providers"),
             Static("", id="footer-info"),
-            Input(placeholder="/run  /provider colab  /settings  /ps  /usage  /connect  /quit", id="cmd-input"),
+            Input(placeholder="/run  /provider colab  /trending  /settings  /ps  /usage  /quit", id="cmd-input"),
         )
         yield Footer()
 
@@ -410,6 +412,8 @@ class ModserveApp(App[None]):
             )
         elif cmd == "connect":
             self.action_connect_missing()
+        elif cmd == "trending":
+            self.action_load_trending()
         elif cmd:
             self.notify(f"Unknown command: /{cmd}", severity="warning")
 
@@ -439,6 +443,26 @@ class ModserveApp(App[None]):
 
     def action_refresh_status(self) -> None:
         self._render_view()
+
+    def action_load_trending(self) -> None:
+        self.notify("Fetching trending HF GGUF models (<=60B)...")
+
+        def _worker() -> None:
+            presets = fetch_trending_gguf_presets(max_params_b=60.0, limit=5)
+            if not presets:
+                self.call_from_thread(self.notify, "No trending GGUF models found (offline?).", severity="warning")
+                return
+            existing = {p.get("model_id") for p in get_presets()}
+            added = 0
+            for p in presets:
+                if p["model_id"] not in existing:
+                    save_preset(p)
+                    existing.add(p["model_id"])
+                    added += 1
+            self.call_from_thread(self._render_view)
+            self.call_from_thread(self.notify, f"Added {added} trending preset(s) (<=60B).")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def action_connect_missing(self) -> None:
         for s in get_all_provider_statuses():
