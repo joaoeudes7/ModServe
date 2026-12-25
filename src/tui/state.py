@@ -114,6 +114,18 @@ def save_preset(preset: dict[str, Any]) -> None:
     save_config(cfg)
 
 
+def remove_preset(model_id: str) -> bool:
+    """Remove a model from saved favorites. Returns True if removed."""
+    cfg = load_config()
+    presets = list(get_presets())
+    remaining = [p for p in presets if str(p.get("model_id", "")) != model_id]
+    if len(remaining) == len(presets):
+        return False
+    cfg["presets"] = remaining
+    save_config(cfg)
+    return True
+
+
 def get_hf_token() -> str:
     return (
         os.environ.get("HF_TOKEN")
@@ -300,6 +312,7 @@ __all__ = [
     "parse_params_b",
     "parse_slash_command",
     "redact_argv",
+    "remove_preset",
     "save_global_settings",
     "save_preset",
     "save_provider_config",

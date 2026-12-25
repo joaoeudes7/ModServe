@@ -20,6 +20,9 @@ class TestTuiState:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert len(data["presets"]) == 2
         assert data["presets"][-1]["model_id"] == "org/custom"
+        assert state.remove_preset("org/custom") is True
+        assert state.remove_preset("org/custom") is False
+        assert len(state.get_presets()) == 1
 
     def test_save_global_settings_persists_provider_and_hf_token(self, monkeypatch, tmp_path):
         cfg_path = tmp_path / "config.json"

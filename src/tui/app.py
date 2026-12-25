@@ -29,6 +29,7 @@ from .state import (
     load_provider_config,
     parse_slash_command,
     redact_argv,
+    remove_preset,
     save_global_settings,
     save_preset,
     save_provider_config,
@@ -466,7 +467,9 @@ class ModserveApp(App[None]):
         mid = str(preset.get("model_id", ""))
         existing = {str(p.get("model_id", "")) for p in get_presets()}
         if mid in existing:
-            self.notify(f"Already in favorites: {mid}")
+            remove_preset(mid)
+            self._render_view()
+            self.notify(f"Removed from favorites: {mid}")
             return
         save_preset(preset)
         self._render_view()
