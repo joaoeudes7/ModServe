@@ -25,6 +25,7 @@ from .state import (
     get_provider_status,
     load_provider_config,
     parse_slash_command,
+    redact_argv,
     save_global_settings,
     save_preset,
     save_provider_config,
@@ -78,16 +79,20 @@ class SettingsScreen(Screen[None]):
             self.notify(f"Unknown provider: {default_provider}", severity="error")
             return
         save_global_settings(default_provider or self.active_provider, hf_token)
-        save_provider_config("modal", {
+        modal_cfg = load_provider_config("modal")
+        modal_cfg.update({
             "api_key": self.query_one("#modal-key", Input).value.strip(),
             "default_gpu": self.query_one("#modal-gpu", Input).value.strip() or "T4",
             "default_timeout": self.query_one("#modal-timeout", Input).value.strip() or "4h",
         })
-        save_provider_config("colab", {
+        save_provider_config("modal", modal_cfg)
+        colab_cfg = load_provider_config("colab")
+        colab_cfg.update({
             "api_key": self.query_one("#colab-key", Input).value.strip(),
             "default_gpu": self.query_one("#colab-gpu", Input).value.strip() or "T4",
             "default_timeout": self.query_one("#colab-timeout", Input).value.strip() or "4h",
         })
+        save_provider_config("colab", colab_cfg)
         self.app.active_provider = default_provider or self.active_provider  # type: ignore[attr-defined]
         self.notify("Settings saved.")
         self.app.pop_screen()
@@ -208,7 +213,7 @@ class SessionScreen(Screen[None]):
         if argv[0] == "modserve":
             argv = [sys.executable, "-m", "src.cli", *argv[1:]]
         log = self.query_one("#session-log", Log)
-        log.write_line(f"$ {' '.join(argv)}")
+        log.write_line(f"$ {' '.join(redact_argv(argv))}")
         threading.Thread(target=self._run_proc, args=(argv,), daemon=True).start()
 
     def _run_proc(self, argv: list[str]) -> None:
@@ -240,6 +245,14 @@ class SessionScreen(Screen[None]):
         if self._proc is not None and self._proc.poll() is None:
             self._proc.terminate()
             self.notify("Stopping session...")
+
+    def on_unmount(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
 
     def action_stop_and_back(self) -> None:
         self.action_stop_session()
@@ -334,6 +347,8 @@ class ModserveApp(App[None]):
         elif cmd == "provider" and arg in PROVIDERS:
             self.active_provider = arg
             self._render_view()
+            if not get_provider_status(arg).ready:
+                self.action_connect_missing()
         elif cmd == "connect":
             self.action_connect_missing()
         elif cmd:

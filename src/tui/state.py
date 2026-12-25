@@ -127,7 +127,19 @@ def save_global_settings(default_provider: str, hf_token: str = "") -> None:
     cfg = load_config()
     if hf_token:
         cfg["hf_token"] = hf_token
+    else:
+        cfg.pop("hf_token", None)
     save_config(cfg)
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Return a copy of argv with secret flag values replaced by '<redacted>'."""
+    secret_flags = {"--hf-token", "--api-key"}
+    safe = list(argv)
+    for idx, token in enumerate(safe[:-1]):
+        if token in secret_flags:
+            safe[idx + 1] = "<redacted>"
+    return safe
 
 
 def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str = "4h") -> str:
@@ -215,6 +227,7 @@ __all__ = [
     "get_provider_status",
     "load_provider_config",
     "parse_slash_command",
+    "redact_argv",
     "save_global_settings",
     "save_preset",
     "save_provider_config",

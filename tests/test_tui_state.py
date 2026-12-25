@@ -69,3 +69,27 @@ class TestTuiState:
         assert "--api-key" in argv
         assert "--hf-token" in argv
         assert "--yes" in argv
+
+    def test_redact_argv_masks_secrets(self):
+        argv = state.build_run_argv(
+            "modal",
+            "org/model",
+            api_key="top-secret",
+            hf_token="hf_private",
+        )
+        safe = state.redact_argv(argv)
+        assert "top-secret" not in safe
+        assert "hf_private" not in safe
+        assert safe[safe.index("--api-key") + 1] == "<redacted>"
+        assert safe[safe.index("--hf-token") + 1] == "<redacted>"
+
+    def test_save_global_settings_clears_hf_token(self, monkeypatch, tmp_path):
+        cfg_path = tmp_path / "config.json"
+        monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(cfg_path))
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+        state.save_global_settings("modal", hf_token="hf_old")
+        assert state.get_hf_token() == "hf_old"
+        state.save_global_settings("modal", hf_token="")
+        assert state.get_hf_token() == ""
+        assert "hf_token" not in json.loads(cfg_path.read_text(encoding="utf-8"))
