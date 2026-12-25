@@ -11,7 +11,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.suggester import SuggestFromList
-from textual.widgets import Footer, Header, Input, Log, Static
+from textual.widgets import Footer, Header, Input, Log, OptionList, Static
+from textual.widgets.option_list import Option
 
 from src.providers import PROVIDERS
 
@@ -303,14 +304,19 @@ class SessionScreen(Screen[None]):
         self.app.pop_screen()
 
 
+_LOAD_MORE_ID = "__load_more__"
+
+
 class ModserveApp(App[None]):
     """Fast, keyboard-first launcher TUI for modserve."""
 
     TITLE = "modserve ui"
-    AUTO_FOCUS = None
     BINDINGS = [
         Binding("q", "quit", "Quit"),
+        Binding("j", "move_down", "Down", show=False),
+        Binding("k", "move_up", "Up", show=False),
         Binding("enter", "launch_preset", "Launch"),
+        Binding("f", "favorite_selected", "Favorite"),
         Binding("p", "toggle_provider", "Provider"),
         Binding("m", "open_picker", "Model"),
         Binding("s", "open_settings", "Settings"),
@@ -323,18 +329,24 @@ class ModserveApp(App[None]):
     def __init__(self) -> None:
         super().__init__()
         self.active_provider = get_active_provider_name()
+        self._trending: list[dict[str, Any]] = []
+        self._trending_limit = 5
+        self._search_query = ""
+        self._visible_models: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
         yield Vertical(
             Static("", id="badges"),
-            Static("", id="presets"),
+            Static("[bold]FAVORITES & TRENDING (<=60B)[/] [dim](j/k move, Enter launch, f favorite)[/]", id="models-header"),
+            OptionList(id="model-list"),
             Static("", id="providers"),
             Static("", id="footer-info"),
             Input(
-                placeholder="/run  /provider colab  /trending  /settings  /ps  /usage  /quit",
+                placeholder="/search <q>  /run  /provider colab  /trending  /settings  /ps  /usage  /quit",
                 suggester=SuggestFromList(
                     [
+                        "/search ",
                         "/run",
                         "/provider modal",
                         "/provider colab",
@@ -355,13 +367,14 @@ class ModserveApp(App[None]):
 
     def on_mount(self) -> None:
         self._render_view()
-        self.set_focus(None)
+        self.query_one("#model-list", OptionList).focus()
         if not any(s.ready for s in get_all_provider_statuses()):
             self.push_screen(SettingsScreen(self.active_provider))
+        self.action_load_trending(silent=True)
 
     def on_screen_resume(self) -> None:
         self._render_view()
-        self.set_focus(None)
+        self.query_one("#model-list", OptionList).focus()
 
     def _render_view(self) -> None:
         statuses = get_all_provider_statuses()
@@ -370,17 +383,46 @@ class ModserveApp(App[None]):
             f"{badge_line}    active: [bold]{self.active_provider}[/]"
         )
 
-        preset_lines = ["[bold]PRESETS[/] [dim](Enter to launch)[/]"]
-        for idx, preset in enumerate(get_presets()):
-            marker = ">" if idx == 0 else " "
-            gpu = str(preset.get("gpu", "T4"))
-            timeout = str(preset.get("timeout", "4h"))
-            cache = str(preset.get("cache", "turbo4"))
+        favorites = get_presets()
+        fav_ids = {str(p.get("model_id", "")) for p in favorites}
+        self._visible_models = []
+        option_list = self.query_one("#model-list", OptionList)
+        prev_idx = option_list.highlighted or 0
+        option_list.clear_options()
+
+        for p in favorites:
+            gpu = str(p.get("gpu", "T4"))
+            timeout = str(p.get("timeout", "4h"))
+            cache = str(p.get("cache", "turbo4"))
             cost = estimate_preset_cost(self.active_provider, gpu, timeout)
-            preset_lines.append(
-                f"  {marker} {preset['model_id']} | {gpu} | {timeout} | {cache} | {cost}"
+            self._visible_models.append(p)
+            option_list.add_option(
+                Option(f"★ {p['model_id']} | {gpu} | {timeout} | {cache} | {cost}")
             )
-        self.query_one("#presets", Static).update("\n".join(preset_lines))
+
+        for p in self._trending:
+            mid = str(p.get("model_id", ""))
+            if mid in fav_ids:
+                continue
+            gpu = str(p.get("gpu", "T4"))
+            timeout = str(p.get("timeout", "4h"))
+            cache = str(p.get("cache", "turbo4"))
+            cost = estimate_preset_cost(self.active_provider, gpu, timeout)
+            self._visible_models.append(p)
+            option_list.add_option(
+                Option(f"  {mid} | {gpu} | {timeout} | {cache} | {cost}")
+            )
+
+        option_list.add_option(Option("  Load more...", id=_LOAD_MORE_ID))
+        if self._visible_models:
+            option_list.highlighted = min(prev_idx, len(self._visible_models) - 1)
+
+        header = "[bold]FAVORITES & TRENDING (<=60B)[/]"
+        if self._search_query:
+            header += f"  [dim]search: {self._search_query!r}[/]"
+        self.query_one("#models-header", Static).update(
+            f"{header} [dim](j/k move, Enter launch, f favorite)[/]"
+        )
 
         provider_lines = ["\n[bold]PROVIDERS[/]"]
         for s in statuses:
@@ -397,11 +439,45 @@ class ModserveApp(App[None]):
             f"\n  Config: {get_config_path()}\n"
         )
 
+    def _selected_preset(self) -> dict[str, Any]:
+        option_list = self.query_one("#model-list", OptionList)
+        idx = option_list.highlighted
+        if idx is not None and 0 <= idx < len(self._visible_models):
+            return self._visible_models[idx]
+        return get_presets()[0]
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id == _LOAD_MORE_ID:
+            self._trending_limit += 5
+            self.action_load_trending()
+            return
+        self.action_launch_preset()
+
+    def action_move_down(self) -> None:
+        ol = self.query_one("#model-list", OptionList)
+        ol.action_cursor_down()
+
+    def action_move_up(self) -> None:
+        ol = self.query_one("#model-list", OptionList)
+        ol.action_cursor_up()
+
+    def action_favorite_selected(self) -> None:
+        preset = self._selected_preset()
+        mid = str(preset.get("model_id", ""))
+        existing = {str(p.get("model_id", "")) for p in get_presets()}
+        if mid in existing:
+            self.notify(f"Already in favorites: {mid}")
+            return
+        save_preset(preset)
+        self._render_view()
+        self.notify(f"Added to favorites: {mid}")
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "cmd-input":
             return
         cmd, arg = parse_slash_command(event.value)
         event.input.value = ""
+        self.query_one("#model-list", OptionList).focus()
         if cmd in ("quit", "exit", "q"):
             self.exit()
         elif cmd in ("settings", "config", "s"):
@@ -410,6 +486,10 @@ class ModserveApp(App[None]):
             self.action_launch_preset()
         elif cmd in ("model", "picker", "m"):
             self.action_open_picker()
+        elif cmd == "search":
+            self._search_query = arg
+            self._trending_limit = 5
+            self.action_load_trending()
         elif cmd == "provider" and arg in PROVIDERS:
             self.active_provider = arg
             self._render_view()
@@ -432,6 +512,7 @@ class ModserveApp(App[None]):
         elif cmd == "connect":
             self.action_connect_missing()
         elif cmd == "trending":
+            self._search_query = ""
             self.action_load_trending()
         elif cmd:
             self.notify(f"Unknown command: /{cmd}", severity="warning")
@@ -440,11 +521,16 @@ class ModserveApp(App[None]):
         self.query_one("#cmd-input", Input).focus()
 
     def action_launch_preset(self) -> None:
-        preset = get_presets()[0]
-        self.push_screen(SessionScreen(self.active_provider, preset))
+        option_list = self.query_one("#model-list", OptionList)
+        idx = option_list.highlighted
+        if idx is not None and idx == len(self._visible_models):
+            self._trending_limit += 5
+            self.action_load_trending()
+            return
+        self.push_screen(SessionScreen(self.active_provider, self._selected_preset()))
 
     def action_open_picker(self) -> None:
-        self.push_screen(PickerScreen(self.active_provider, get_presets()[0]))
+        self.push_screen(PickerScreen(self.active_provider, self._selected_preset()))
 
     def action_open_settings(self) -> None:
         self.push_screen(SettingsScreen(self.active_provider))
@@ -463,23 +549,31 @@ class ModserveApp(App[None]):
     def action_refresh_status(self) -> None:
         self._render_view()
 
-    def action_load_trending(self) -> None:
-        self.notify("Fetching trending HF GGUF models (<=60B)...")
+    def action_load_trending(self, silent: bool = False) -> None:
+        if not silent:
+            label = f"searching '{self._search_query}'" if self._search_query else "trending"
+            self.notify(f"Fetching HF GGUF {label} (<=60B)...")
+        limit = self._trending_limit
+        query = self._search_query
 
         def _worker() -> None:
-            presets = fetch_trending_gguf_presets(max_params_b=60.0, limit=5)
+            presets = fetch_trending_gguf_presets(
+                max_params_b=60.0,
+                limit=limit,
+                search=query,
+            )
             if not presets:
-                self.call_from_thread(self.notify, "No trending GGUF models found (offline?).", severity="warning")
+                if not silent:
+                    self.call_from_thread(
+                        self.notify,
+                        "No GGUF models found (offline or no match).",
+                        severity="warning",
+                    )
                 return
-            existing = {p.get("model_id") for p in get_presets()}
-            added = 0
-            for p in presets:
-                if p["model_id"] not in existing:
-                    save_preset(p)
-                    existing.add(p["model_id"])
-                    added += 1
+            self._trending = presets
             self.call_from_thread(self._render_view)
-            self.call_from_thread(self.notify, f"Added {added} trending preset(s) (<=60B).")
+            if not silent:
+                self.call_from_thread(self.notify, f"Loaded {len(presets)} model(s) (<=60B).")
 
         threading.Thread(target=_worker, daemon=True).start()
 

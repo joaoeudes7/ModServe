@@ -244,17 +244,21 @@ def gpu_for_params_b(params_b: float | None) -> str:
 def fetch_trending_gguf_presets(
     max_params_b: float = 60.0,
     limit: int = 5,
+    search: str = "",
 ) -> list[dict[str, Any]]:
     """Fetch trending Hugging Face GGUF models up to `max_params_b` billions of params."""
     try:
         from huggingface_hub import HfApi
 
         api = HfApi(token=get_hf_token() or None)
-        models = api.list_models(
-            filter="gguf",
-            sort="trending_score",
-            limit=max(limit * 6, 30),
-        )
+        kwargs: dict[str, Any] = {
+            "filter": "gguf",
+            "sort": "trending_score",
+            "limit": max(limit * 6, 30),
+        }
+        if search.strip():
+            kwargs["search"] = search.strip()
+        models = api.list_models(**kwargs)
     except Exception:
         return []
 

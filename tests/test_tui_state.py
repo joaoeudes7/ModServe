@@ -116,10 +116,11 @@ class TestTuiState:
             def __init__(self, token=None):
                 del token
 
-            def list_models(self, *, filter=None, sort=None, limit=None):
+            def list_models(self, *, filter=None, sort=None, limit=None, search=None):
                 assert filter == "gguf"
                 assert sort == "trending_score"
                 assert limit is not None
+                del search
                 return [
                     FakeModel("org/big-70B-GGUF"),
                     FakeModel("org/small-4B-GGUF"),
