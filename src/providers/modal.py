@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from typing import Any
 
@@ -31,6 +30,8 @@ MODAL_INFO = ProviderInfo(
     supports_persistent_volumes=True,
     gpu_tiers=MODAL_GPU_TIERS,
     cost_unit="usd",
+    login_cmd=("modal", "token", "new"),  # SDK browser login
+    pip_package="modal",
 )
 
 
@@ -38,9 +39,9 @@ class ModalProvider:
     info: ProviderInfo = MODAL_INFO
 
     def check_available(self) -> bool:
-        if not shutil.which("modal"):
+        if not self.info.find_cli():
             print("  Modal CLI not found.")
-            print("  Install: pip install modal")
+            print(f"  Install: {self.info.install_hint}  (or run `modserve` TUI and press c to connect)")
             return False
         return True
 

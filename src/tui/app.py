@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 import webbrowser
 import sys
@@ -16,7 +17,18 @@ from textual.widgets import Footer, Input, Log, OptionList, Select, Static, Tabb
 from textual.widgets.option_list import Option
 
 from src.engines import ENGINES
-from src.providers import DEFAULT_DOCKER_IMAGE, PROVIDERS, get_docker_image
+from src.providers import (
+    AUTO_DOCKER_IMAGE,
+    DEFAULT_CTX_LABEL,
+    DEFAULT_DOCKER_IMAGE,
+    PROVIDERS,
+    coerce_cache_type,
+    get_default_ctx_size,
+    get_docker_image,
+    get_extra_args,
+    parse_ctx_size,
+    resolve_docker_image,
+)
 
 from .state import (
     build_run_argv,
@@ -33,7 +45,6 @@ from .state import (
     get_page_size,
     get_presets,
     get_provider_status,
-    load_config,
     load_provider_config,
     parse_slash_command,
     redact_argv,
@@ -55,6 +66,22 @@ _CUSTOM_IMAGE = "__custom__"
 def _bar(crumb: str) -> Static:
     """Single breadcrumb bar shared by every screen (replaces Header + title rows)."""
     return Static(f"[bold #3fa36a]◆ modserve[/]  [dim]›[/]  {crumb}", classes="topbar")
+
+
+_IMAGE_COL = 28  # width of the IMAGE column (shown when docker_image is "auto")
+_PROVIDER_CHOICES = " | ".join(PROVIDERS)
+
+
+def _gpu_timeout_fields(name: str, cfg: dict[str, Any]) -> tuple[Static, Horizontal]:
+    """Shared "Default GPU / Timeout" row for a provider's settings section."""
+    return (
+        Static("Default GPU / Timeout", classes="field-label"),
+        Horizontal(
+            Input(value=str(cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id=f"{name}-gpu"),
+            Input(value=str(cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id=f"{name}-timeout"),
+            classes="row-2",
+        ),
+    )
 
 
 class SettingsScreen(Screen[None]):
@@ -83,21 +110,27 @@ class SettingsScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         modal_cfg = load_provider_config("modal")
         colab_cfg = load_provider_config("colab")
+        kaggle_cfg = load_provider_config("kaggle")
         modal_badge = get_provider_status("modal").badge.replace("[", r"\[")
         colab_badge = get_provider_status("colab").badge.replace("[", r"\[")
+        kaggle_badge = get_provider_status("kaggle").badge.replace("[", r"\[")
         yield _bar("[bold]Settings[/]")
         yield VerticalScroll(
             Static(f"[bold]GLOBAL[/]  [dim]{get_config_path()}[/]", classes="section-title"),
-            Static("Default provider (modal | colab)", classes="field-label"),
-            Input(value=self.active_provider, placeholder="modal | colab", id="default-provider"),
-            Static("Hugging Face token (optional, gated models)", classes="field-label"),
-            Input(value=get_hf_token(), placeholder="hf_...", password=True, id="hf-token"),
+            Static(f"Default provider ({_PROVIDER_CHOICES})", classes="field-label"),
+            Input(value=self.active_provider, placeholder=_PROVIDER_CHOICES, id="default-provider"),
             Static("Max model size for HF trending/search (B params)", classes="field-label"),
             Input(value=f"{get_max_params_b():g}", placeholder="e.g. 14, 32, 60, 120", id="max-params-b"),
             Static("Trending: models per fetch / max age (days)", classes="field-label"),
             Horizontal(
                 Input(value=str(get_page_size()), placeholder="e.g. 5, 10", id="page-size"),
                 Input(value=str(get_max_age_days()), placeholder="e.g. 30, 60, 180", id="max-age"),
+                classes="row-2",
+            ),
+            Static("Context size / extra server args (appended to the engine command)", classes="field-label"),
+            Horizontal(
+                Input(value=get_default_ctx_size(), placeholder="ctx, e.g. 64k, 128k, 220k", id="ctx-size"),
+                Input(value=get_extra_args(), placeholder="e.g. --jinja --rope-scaling yarn", id="extra-args"),
                 classes="row-2",
             ),
             Static("Inference engine", classes="field-label"),
@@ -137,19 +170,11 @@ class SettingsScreen(Screen[None]):
                 id="docker-custom",
             ),
             Static(f"[bold]MODAL[/]  {modal_badge}", classes="section-title"),
-            Static("Default GPU / Timeout", classes="field-label"),
-            Horizontal(
-                Input(value=str(modal_cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id="modal-gpu"),
-                Input(value=str(modal_cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id="modal-timeout"),
-                classes="row-2",
-            ),
+            *_gpu_timeout_fields("modal", modal_cfg),
             Static(f"[bold]COLAB[/]  {colab_badge}", classes="section-title"),
-            Static("Default GPU / Timeout", classes="field-label"),
-            Horizontal(
-                Input(value=str(colab_cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id="colab-gpu"),
-                Input(value=str(colab_cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id="colab-timeout"),
-                classes="row-2",
-            ),
+            *_gpu_timeout_fields("colab", colab_cfg),
+            Static(f"[bold]KAGGLE[/]  {kaggle_badge}", classes="section-title"),
+            *_gpu_timeout_fields("kaggle", kaggle_cfg),
             classes="panel",
         )
         yield Footer()
@@ -181,7 +206,6 @@ class SettingsScreen(Screen[None]):
 
     def action_save(self) -> None:
         default_provider = self.query_one("#default-provider", Input).value.strip().lower()
-        hf_token = self.query_one("#hf-token", Input).value.strip()
         raw_max = self.query_one("#max-params-b", Input).value.strip().lower().rstrip("b")
         try:
             max_params_b = float(raw_max) if raw_max else 60.0
@@ -200,6 +224,19 @@ class SettingsScreen(Screen[None]):
                 raise ValueError
         except ValueError:
             self.notify("Models per fetch and max age must be positive integers.", severity="error")
+            return
+        ctx_text = self.query_one("#ctx-size", Input).value.strip() or DEFAULT_CTX_LABEL
+        try:
+            if parse_ctx_size(ctx_text) < 512:
+                raise ValueError
+        except ValueError:
+            self.notify("Context size must look like 65536 or 128k.", severity="error")
+            return
+        extra_args = self.query_one("#extra-args", Input).value.strip()
+        try:
+            shlex.split(extra_args)
+        except ValueError:
+            self.notify("Extra args have unbalanced quotes.", severity="error")
             return
         choice = self.query_one("#docker-select", Select).value
         image = (
@@ -221,11 +258,12 @@ class SettingsScreen(Screen[None]):
             return
         save_global_settings(
             default_provider or self.active_provider,
-            hf_token,
             docker_image=image,
             engine=engine_name,
             engine_cmd=engine_cmd,
             engine_health=engine_health,
+            ctx_size=ctx_text,
+            extra_args=extra_args,
             max_params_b=max_params_b,
             page_size=page_size,
             max_age_days=max_age,
@@ -233,18 +271,13 @@ class SettingsScreen(Screen[None]):
         self.app._page_size = page_size  # type: ignore[attr-defined]
         self.app._max_age_days = max_age  # type: ignore[attr-defined]
         self.app._max_params_b = max_params_b  # type: ignore[attr-defined]
-        modal_cfg = load_provider_config("modal")
-        modal_cfg.update({
-            "default_gpu": self.query_one("#modal-gpu", Input).value.strip() or "T4",
-            "default_timeout": self.query_one("#modal-timeout", Input).value.strip() or "4h",
-        })
-        save_provider_config("modal", modal_cfg)
-        colab_cfg = load_provider_config("colab")
-        colab_cfg.update({
-            "default_gpu": self.query_one("#colab-gpu", Input).value.strip() or "T4",
-            "default_timeout": self.query_one("#colab-timeout", Input).value.strip() or "4h",
-        })
-        save_provider_config("colab", colab_cfg)
+        for name in ("modal", "colab", "kaggle"):
+            cfg = load_provider_config(name)
+            cfg.update({
+                "default_gpu": self.query_one(f"#{name}-gpu", Input).value.strip() or "T4",
+                "default_timeout": self.query_one(f"#{name}-timeout", Input).value.strip() or "4h",
+            })
+            save_provider_config(name, cfg)
         self.app.active_provider = default_provider or self.active_provider  # type: ignore[attr-defined]
         self.notify("Settings saved.")
         self.app.pop_screen()
@@ -373,10 +406,6 @@ class CommandOutputScreen(Screen[None]):
             log.write_line(line)
 
 
-_LOGIN_CMDS = {
-    "modal": ["modal", "token", "new"],  # SDK browser login
-    "colab": ["colab", "usage"],  # triggers Google OAuth on first call
-}
 _ANY_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
@@ -385,6 +414,7 @@ class LoginScreen(Screen[None]):
 
     BINDINGS = [
         Binding("escape", "back", "Back"),
+        Binding("i", "install", "Install CLI"),
         Binding("l", "login", "(Re)login"),
         Binding("o", "open_url", "Open link"),
         Binding("k", "api_key", "Server key"),
@@ -395,6 +425,7 @@ class LoginScreen(Screen[None]):
         self.provider_name = provider_name
         self._url = ""
         self._proc: subprocess.Popen[str] | None = None
+        self._after_install = False
 
     def compose(self) -> ComposeResult:
         yield _bar(f"[bold]Connect[/]  [dim]›[/]  {self.provider_name}")
@@ -408,7 +439,10 @@ class LoginScreen(Screen[None]):
 
     def on_mount(self) -> None:
         self._refresh_status()
-        if not get_provider_status(self.provider_name).ready:
+        st = get_provider_status(self.provider_name)
+        if not st.cli_found:
+            self.notify(f"{self.provider_name} CLI not found — press i to install.", severity="warning")
+        elif not st.ready:
             self.action_login()
 
     def _refresh_status(self, note: str = "") -> None:
@@ -416,19 +450,32 @@ class LoginScreen(Screen[None]):
         if st.ready:
             head = f"[#3fa36a]● connected[/]  via {self.provider_name} SDK login"
         elif not st.cli_found:
-            head = f"[#d4574c]✗ CLI missing[/]  install: {st.install_hint}"
+            head = f"[#d4574c]✗ CLI missing[/]  press [bold]i[/] to run: {st.install_hint}"
         else:
             head = "[#d4a72c]○ login required[/]  — a browser link will appear below"
-        keys = "[dim]l re-login · o open link · k server API key (optional) · Esc back[/]"
+        keys = "[dim]i install CLI · l re-login · o open link · k server API key (optional) · Esc back[/]"
         self.query_one("#login-status", Static).update(f"{head}  {note}\n  {keys}")
+
+    def action_install(self) -> None:
+        info = PROVIDERS[self.provider_name].info
+        if info.find_cli():
+            self.notify("CLI already installed.")
+            return
+        argv = info.install_cmd
+        if not argv or (self._proc is not None and self._proc.poll() is None):
+            return
+        self.query_one("#login-log", Log).write_line(f"$ {' '.join(argv)}")
+        self._after_install = True
+        threading.Thread(target=self._run, args=(argv,), daemon=True).start()
 
     def action_login(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
         if not get_provider_status(self.provider_name).cli_found:
-            self.notify("CLI not installed.", severity="error")
+            self.notify("CLI not installed — press i to install.", severity="error")
             return
-        argv = _LOGIN_CMDS[self.provider_name]
+        argv = list(PROVIDERS[self.provider_name].info.login_cmd)
+        argv[0] = PROVIDERS[self.provider_name].info.find_cli() or argv[0]
         self.query_one("#login-log", Log).write_line(f"$ {' '.join(argv)}")
         self.query_one("#login-url", Static).update("  [#d4a72c]⠋ waiting for login link…[/]")
         threading.Thread(target=self._run, args=(argv,), daemon=True).start()
@@ -459,6 +506,15 @@ class LoginScreen(Screen[None]):
 
     def _done(self, rc: int) -> None:
         self._url = ""
+        if self._after_install:
+            self._after_install = False
+            self._refresh_status()
+            if rc == 0 and get_provider_status(self.provider_name).cli_found:
+                self.notify("CLI installed.")
+                self.action_login()
+            else:
+                self.query_one("#login-url", Static).update(f"  [#d4574c]✗ install failed (exit {rc})[/]  [dim]press i to retry[/]")
+            return
         if rc == 0:
             self.query_one("#login-url", Static).update("  [#3fa36a]✓ login complete[/]")
             self.app.refresh_balances()  # type: ignore[attr-defined]
@@ -519,15 +575,51 @@ class ApiKeyScreen(Screen[None]):
         self.app.pop_screen()
 
 
+_HF_OPTION_ID = "huggingface"
+
+
+def _divider(title: str) -> Option:
+    """Non-selectable section header for an OptionList."""
+    return Option(f"[dim]── {title} {'─' * max(2, 40 - len(title))}[/]", disabled=True)
+
+
+class HfTokenScreen(Screen[None]):
+    """Hugging Face access token (gated models, higher rate limits)."""
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
+
+    def compose(self) -> ComposeResult:
+        has_token = "[#3fa36a]token saved[/] — leave empty to keep, enter new to replace" if get_hf_token() else "no token saved yet"
+        yield _bar("[bold]Connect[/]  [dim]›[/]  Hugging Face")
+        yield Vertical(
+            Static("[bold]Hugging Face token[/]  [dim](optional — gated models and higher rate limits)[/]"),
+            Static(f"  [dim]{has_token}[/]"),
+            Input(placeholder="hf_...", password=True, id="hf-token-input"),
+            Static("  [dim]Enter save · Esc back · create one at huggingface.co/settings/tokens[/]"),
+            classes="panel",
+        )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#hf-token-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        token = event.value.strip()
+        if token:
+            save_global_settings(self.app.active_provider, token)  # type: ignore[attr-defined]
+        self.notify("Hugging Face token saved." if token else "Hugging Face: token unchanged.")
+        self.app.pop_screen()
+
+
 class ConnectScreen(Screen[None]):
-    """List providers; Enter picks one and asks for its API key."""
+    """Providers and Hugging Face in one list; Enter signs in / sets the token."""
 
     BINDINGS = [Binding("escape", "app.pop_screen", "Back")]
 
     def compose(self) -> ComposeResult:
         yield _bar("[bold]Connect a provider[/]")
         yield Vertical(
-            Static("[dim]Select a provider · Enter to sign in (browser/SDK login)[/]"),
+            Static("[dim]Select an entry · Enter to sign in (provider) or set a token (Hugging Face)[/]"),
             OptionList(id="provider-list"),
             classes="panel",
         )
@@ -543,6 +635,7 @@ class ConnectScreen(Screen[None]):
     def refresh_list(self) -> None:
         ol = self.query_one("#provider-list", OptionList)
         ol.clear_options()
+        ol.add_option(_divider("PROVIDERS"))
         for st in get_all_provider_statuses():
             dot = "[#3fa36a]●[/]" if st.ready else "[#d4a72c]○[/]"
             has_key = bool(load_provider_config(st.name).get("api_key"))
@@ -553,10 +646,19 @@ class ConnectScreen(Screen[None]):
                 tail = f"login required · {st.install_hint}" if not st.cli_found else "login required"
             active = "  [bold #3fa36a]default[/]" if st.name == self.app.active_provider else ""  # type: ignore[attr-defined]
             ol.add_option(Option(f"{dot} {st.name:<8s} [dim]{tail}[/]{active}", id=st.name))
+        has_hf = bool(get_hf_token())
+        hf_dot = "[#3fa36a]●[/]" if has_hf else "[#d4a72c]○[/]"
+        hf_tail = "token set" if has_hf else "no token · optional (gated models, rate limits)"
+        ol.add_option(_divider("HUGGING FACE"))
+        ol.add_option(Option(f"{hf_dot} {'hf':<8s} [dim]{hf_tail}[/]", id=_HF_OPTION_ID))
+        if not ol.highlighted:  # skip the leading divider
+            ol.highlighted = 1
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if event.option_id:
+        if event.option_id == _HF_OPTION_ID:
+            self.app.push_screen(HfTokenScreen())
+        elif event.option_id:
             self.app.push_screen(LoginScreen(str(event.option_id)))
 
 
@@ -587,11 +689,14 @@ class ConfirmScreen(ModalScreen[bool]):
         gpu, timeout = str(p.get("gpu", "T4")), str(p.get("timeout", "4h"))
         cost = estimate_preset_cost(self.provider, gpu, timeout)
         engine = get_active_engine()
-        image = str(load_config().get("docker_image") or engine.default_image or "(not set)")
+        image = resolve_docker_image(str(p.get("model_id", "")), "", str(p.get("gguf_filename", "")), engine.name) or engine.default_image
         cache = str(p.get("cache", "turbo4"))
         warn = ""
-        if engine.kv_cache_types and cache.startswith("turbo") and "turboquant" not in image.lower():
-            warn = f"\n  [#d4a72c]⚠ cache {cache} needs a TurboQuant image; this one may reject it (use q8_0).[/]\n"
+        if engine.kv_cache_types and coerce_cache_type(cache, image) != cache:
+            warn = (
+                f"\n  [#d4a72c]⚠ cache {cache} isn't supported by {image};"
+                f" it will run with {coerce_cache_type(cache, image)}.[/]\n"
+            )
         yield Vertical(
             Static(f"[bold #3fa36a]Launch this model?[/]\n"),
             Static(
@@ -785,8 +890,7 @@ class SessionsScreen(Screen[None]):
 COMMANDS: list[tuple[str, str]] = [
     ("/search ", "search Hugging Face models"),
     ("/run", "launch the highlighted model"),
-    ("/provider modal", "switch to Modal"),
-    ("/provider colab", "switch to Colab"),
+    *((f"/provider {name}", f"switch to {p.info.display_name}") for name, p in PROVIDERS.items()),
     ("/connect", "connect a provider / set API key"),
     ("/trending", "reset to trending models"),
     ("/size ", "max model size in B params"),
@@ -1031,7 +1135,15 @@ class ModserveApp(App[None]):
         cache = str(preset.get("cache", "turbo4")) if self._engine.kv_cache_types else "—"
         cost = estimate_preset_cost(self.active_provider, gpu, timeout)
         mid = str(preset.get("model_id", ""))
-        return f"{mid:<46.46s}  {gpu:<9s}  {timeout:<4s}  {cache:<6s}  {cost}"
+        image = ""
+        if self._auto_image():
+            resolved = resolve_docker_image(mid, "", str(preset.get("gguf_filename", "")), self._engine.name)
+            image = f"{resolved.rsplit('/', 1)[-1]:<{_IMAGE_COL}.{_IMAGE_COL}s}  "
+        return f"{mid:<46.46s}  {gpu:<9s}  {timeout:<4s}  {cache:<6s}  {image}{cost}"
+
+    def _auto_image(self) -> bool:
+        """The IMAGE column only shows when the image is chosen per model (auto)."""
+        return self._engine.name == "llamacpp" and get_docker_image().lower() == AUTO_DOCKER_IMAGE
 
     def _render_view(self) -> None:
         statuses = get_all_provider_statuses()
@@ -1051,7 +1163,9 @@ class ModserveApp(App[None]):
         parts += [f"runs: {running}", "[dim]? help[/]"]
         self.query_one("#topbar", Static).update(sep.join(parts))
         self.query_one("#cols", Static).update(
-            f"{'MODEL':<46.46s}  {'GPU':<9s}  {'TTL':<4s}  {'CACHE' if self._engine.kv_cache_types else '':<6s}  EST."
+            f"{'MODEL':<46.46s}  {'GPU':<9s}  {'TTL':<4s}  {'CACHE' if self._engine.kv_cache_types else '':<6s}  "
+            + (f"{'IMAGE':<{_IMAGE_COL}s}  " if self._auto_image() else "")
+            + "EST."
         )
 
         favorites = get_presets()
@@ -1330,12 +1444,12 @@ class ModserveApp(App[None]):
         self._loading_trending = True
         self._render_view()
         max_b = self._max_params_b
+        fmt = self._engine.model_format
         if not silent:
             label = f"searching '{self._search_query}'" if self._search_query else "trending"
             self.notify(f"Fetching HF {fmt.upper() or 'text-generation'} {label} (<={int(max_b)}B)...")
         limit = self._trending_limit
         max_age = self._max_age_days
-        fmt = self._engine.model_format
         query = self._search_query
 
         def _worker() -> None:

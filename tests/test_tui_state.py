@@ -161,6 +161,8 @@ class TestTuiAppMount:
         from src.tui.app import ModserveApp, PickerScreen, SettingsScreen
 
         monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+        monkeypatch.setenv("KAGGLE_USERNAME", "testuser")
+        monkeypatch.setenv("KAGGLE_KEY", "testkey")
         monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
 
         async def _run():
@@ -169,6 +171,9 @@ class TestTuiAppMount:
                 await pilot.pause()
                 initial = app.active_provider
                 await pilot.press("p")
+                await pilot.pause()
+                assert app.active_provider != initial
+                await pilot.press("shift+tab")
                 await pilot.pause()
                 assert app.active_provider != initial
                 await pilot.press("shift+tab")
@@ -206,3 +211,81 @@ def test_docker_image_config_roundtrip(tmp_path, monkeypatch) -> None:
     assert get_docker_image() == "me/llama:custom"
     save_global_settings("modal", docker_image=DEFAULT_DOCKER_IMAGE)
     assert get_docker_image() == DEFAULT_DOCKER_IMAGE
+
+
+def test_resolve_docker_image_auto() -> None:
+    from src.providers import AUTO_DOCKER_IMAGE, DEFAULT_DOCKER_IMAGE, resolve_docker_image
+
+    assert (
+        resolve_docker_image("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", AUTO_DOCKER_IMAGE)
+        == "mhald/ternary-bonsai-27b-gguf-llamacpp-cuda"
+    )
+    assert (
+        resolve_docker_image("someone/model-IQ2_KT.gguf", AUTO_DOCKER_IMAGE)
+        == "ghcr.io/ikawrakow/ik-llama-cpp:cu12-server"
+    )
+    assert resolve_docker_image("unsloth/Qwen3-30B-GGUF", AUTO_DOCKER_IMAGE) == DEFAULT_DOCKER_IMAGE
+    assert (
+        resolve_docker_image("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "me/custom:latest")
+        == "me/custom:latest"
+    )
+
+
+def test_auto_image_applied_to_env(monkeypatch, tmp_path) -> None:
+    from src import cli
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "c.json"))
+    monkeypatch.delenv("MODSERVE_IMAGE", raising=False)
+    from src.providers import save_config
+
+    save_config({"docker_image": "auto"})
+    cli._apply_docker_image("", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF")
+    assert __import__("os").environ["MODSERVE_IMAGE"] == "mhald/ternary-bonsai-27b-gguf-llamacpp-cuda"
+    monkeypatch.delenv("MODSERVE_IMAGE")
+    cli._apply_docker_image("", "unsloth/Qwen3-30B-GGUF")
+    assert "MODSERVE_IMAGE" not in __import__("os").environ
+
+
+def test_select_image_preset_map() -> None:
+    from src.providers import DEFAULT_DOCKER_IMAGE, resolve_docker_image, select_image_preset
+
+    # format match via the gguf filename, not just the repo name
+    assert select_image_preset("acme/model-GGUF", "model-IQ3_KT.gguf").image.startswith("ghcr.io/ikawrakow")
+    assert select_image_preset("acme/plain-GGUF", "plain-Q4_K_M.gguf").image == DEFAULT_DOCKER_IMAGE
+    # unknown engine -> no preset -> default image
+    assert select_image_preset("x", "", engine="vllm") is None
+    assert resolve_docker_image("x", "auto", "", "vllm") == DEFAULT_DOCKER_IMAGE
+
+
+def test_kv_cache_types_follow_image() -> None:
+    from src.providers import DEFAULT_DOCKER_IMAGE, coerce_cache_type, kv_cache_types_for_image
+
+    assert "turbo4" in kv_cache_types_for_image(DEFAULT_DOCKER_IMAGE)
+    upstream = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+    assert "turbo4" not in kv_cache_types_for_image(upstream)
+    assert coerce_cache_type("turbo4", upstream) == "q8_0"
+    assert coerce_cache_type("q4_0", upstream) == "q4_0"
+    assert coerce_cache_type("turbo3", "me/custom:latest") == "q8_0"
+
+
+def test_drop_flags_removes_flag_and_value() -> None:
+    from src.engines import _drop_flags
+
+    cmd = ["bin", "--kv-unified", "--cache-reuse", "256", "--mlock", "--port", "1"]
+    assert _drop_flags(cmd, ("--kv-unified", "--cache-reuse")) == ["bin", "--mlock", "--port", "1"]
+
+
+def test_ctx_and_extra_args_settings_roundtrip(tmp_path, monkeypatch) -> None:
+    from src.engines import LlamaCppEngine
+    from src.tui.state import save_global_settings
+    from src.providers import get_default_ctx_size, get_extra_args, parse_ctx_size
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "c.json"))
+    assert get_default_ctx_size() == "220k" and get_extra_args() == ""
+    save_global_settings("modal", ctx_size="128k", extra_args="--jinja --rope-scaling yarn")
+    assert parse_ctx_size(get_default_ctx_size()) == 128000
+    assert get_extra_args() == "--jinja --rope-scaling yarn"
+    cmd = LlamaCppEngine().serve_cmd("m/x", extra_args=get_extra_args())
+    assert cmd[-3:] == ["--jinja", "--rope-scaling", "yarn"]
+    save_global_settings("modal", ctx_size="220k", extra_args="")
+    assert get_extra_args() == ""

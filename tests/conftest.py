@@ -76,6 +76,8 @@ def mock_shutil_which(monkeypatch):
             )
         else:
             monkeypatch.setattr(shutil, "which", lambda cmd: None)
+            # also hide CLIs installed next to the test interpreter
+            monkeypatch.setattr("src.providers.ProviderInfo.find_cli", lambda self: None)
         return cmd_exists
 
     return _mock

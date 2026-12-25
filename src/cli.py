@@ -8,7 +8,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +23,8 @@ DEFAULT_GPU = "T4"
 DEFAULT_TIMEOUT = "4h"
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_CTX_SIZE = 220000
+from src.providers import parse_ctx_size  # noqa: E402  (re-exported for callers/tests)
+
 DEFAULT_TIMEOUT_SECS = 14400
 DEFAULT_CACHE_TYPE_K = "turbo4"
 DEFAULT_CACHE_TYPE_V = "turbo4"
@@ -136,6 +137,7 @@ class SessionConfig:
     spec_draft_n_max: int = 7
     sift: bool = True
     max_containers: int = 1
+    extra_args: str = ""
 
     @property
     def ngl(self) -> int:
@@ -165,6 +167,8 @@ class SessionConfig:
             "sift": self.sift,
             "cancelled": False,
         }
+        if self.extra_args:
+            payload["extra_args"] = self.extra_args
         # Engine selection is only recorded when set, so default sessions keep the legacy shape.
         for key, env in (("engine", "MODSERVE_ENGINE"), ("engine_cmd", "MODSERVE_ENGINE_CMD"), ("engine_health", "MODSERVE_ENGINE_HEALTH")):
             if os.environ.get(env):
@@ -232,11 +236,19 @@ def parse_port(value: str) -> int:
     return port
 
 
-def parse_ctx_size(value: str) -> int:
-    value = value.strip().lower()
-    if value.endswith("k"):
-        return int(value[:-1]) * 1000
-    return int(value)
+def _default_ctx_size() -> int:
+    from src.providers import get_default_ctx_size, parse_ctx_size
+
+    try:
+        return parse_ctx_size(get_default_ctx_size())
+    except ValueError:
+        return DEFAULT_CTX_SIZE
+
+
+def _default_extra_args() -> str:
+    from src.providers import get_extra_args
+
+    return get_extra_args()
 
 
 def fmt(secs: int) -> str:
@@ -246,11 +258,9 @@ def fmt(secs: int) -> str:
 
 
 def check_modal() -> bool:
-    if not shutil.which("modal"):
-        print("  Modal CLI not found.")
-        print("  Install: pip install modal")
-        return False
-    return True
+    from src.providers import PROVIDERS
+
+    return PROVIDERS["modal"].check_available()
 
 
 def ensure_auth() -> bool:
@@ -513,6 +523,7 @@ def build_modal_runtime_env(config: SessionConfig) -> dict[str, str]:
         "MODSERVE_CTX_SIZE": str(config.ctx_size),
         "MODSERVE_CTK": config.ctk,
         "MODSERVE_CTV": config.ctv,
+        "MODSERVE_EXTRA_ARGS": config.extra_args,
         "MODSERVE_BATCH_SIZE": str(config.batch_size),
         "MODSERVE_UBATCH_SIZE": str(config.ubatch_size),
         "MODSERVE_DFLASH_MODEL": config.dflash_model,
@@ -545,6 +556,7 @@ def session_config_from_record(sid: str, record: dict[str, Any]) -> SessionConfi
         spec_type=record.get("spec_type", "ngram-mod"),
         spec_draft_n_max=record.get("spec_draft_n_max", 7),
         sift=record.get("sift", record.get("headroom", True)),
+        extra_args=record.get("extra_args", ""),
     )
 
 
@@ -579,6 +591,7 @@ def get_deploy_config(suffix: str, sid: str = DEFAULT_SESSION_ID) -> SessionConf
             spec_type=config.spec_type,
             spec_draft_n_max=config.spec_draft_n_max,
             sift=config.sift,
+            extra_args=config.extra_args,
         )
     return config
 
@@ -634,16 +647,21 @@ def resolve_model_selection(args: argparse.Namespace) -> ModelSelection:
 
 def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int) -> tuple[str, float | None]:
     """Return the least aggressive cache type that fits `gpu`, or (default, None)."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, kv_cache_types_for_image
+
+    # Most compressed last; only types the active image supports are considered.
+    allowed = kv_cache_types_for_image(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
+    ladder = [c for c in ("turbo4", "turbo3", "turbo2") if c in allowed] or [allowed[0]]
     if file_size_gb is None:
-        return "turbo4", None
+        return ladder[0], None
     info = GPU_TIERS.get(gpu)
     if not info:
-        return "turbo4", None
-    for cache in ("turbo4", "turbo3", "turbo2"):
+        return ladder[0], None
+    for cache in ladder:
         vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache)
         if vram <= info["vram"] * 0.85:
             return cache, vram
-    return "turbo4", None
+    return ladder[0], None
 
 
 def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384) -> tuple[str, str]:
@@ -672,7 +690,18 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
     sys.exit(1)
 
 
-def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int, file_size_gb: float | None = None) -> SessionConfig:
+def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int, file_size_gb: float | None = None, image: str | None = None) -> SessionConfig:
+    """`image` is the Docker image in use; pass "" for runners without one (Colab/Kaggle: upstream llama-server)."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, coerce_cache_type
+
+    if image is None:
+        image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
+    for attr in ("cache_type_k", "cache_type_v"):
+        requested = getattr(args, attr)
+        supported = coerce_cache_type(requested, image)
+        if supported != requested:
+            print(f"  KV cache {requested} isn't supported by this image; using {supported}.")
+            setattr(args, attr, supported)
     return SessionConfig(
         sid=resolve_session_id(args.session),
         model_id=selection.model_name,
@@ -685,6 +714,7 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
         gguf_filename=selection.gguf_filename,
         port=port,
         ctx_size=args.ctx_size,
+        extra_args=getattr(args, "extra_args", "") or "",
         ctk=args.cache_type_k,
         ctv=args.cache_type_v,
         batch_size=getattr(args, "batch_size", DEFAULT_BATCH_SIZE),
@@ -1377,7 +1407,7 @@ def cmd_auth(args: argparse.Namespace) -> None:
 
 def cmd_deploy(args: argparse.Namespace) -> None:
     provider = _resolve_provider(args)
-    if provider.info.name == "colab":
+    if provider.info.external_runner:
         provider.deploy()
         sys.exit(1)
 
@@ -1385,6 +1415,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     selection = resolve_model_selection(args)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename)
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
@@ -1434,7 +1465,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     provider = _resolve_provider(args)
-    if provider.info.name == "colab":
+    if provider.info.external_runner:
         if not provider.ensure_auth():
             sys.exit(1)
         selection = resolve_model_selection(args)
@@ -1458,15 +1489,19 @@ def cmd_run(args: argparse.Namespace) -> None:
                 else estimate_gguf_vram(model_info["params_b"], args.ctx_size)
             )
             if req_vram > gpu_vram * 0.85 and not args.force:
-                print(f"\n  Model needs ~{math.ceil(req_vram)} GB VRAM, but Colab {gpu_tier} has {gpu_vram} GB.")
+                print(f"\n  Model needs ~{math.ceil(req_vram)} GB VRAM, but {provider.info.display_name} {gpu_tier} has {gpu_vram} GB.")
                 print("  Try a smaller --ctx-size, a stronger --gpu, or add --force to bypass.\n")
                 sys.exit(1)
-        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port)
-        cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
-        est_cu = cu_rate * (timeout_secs / 3600)
-        print(f"  Provider: {provider.info.display_name} (colab)")
-        print(f"  GPU:      {gpu_tier} (~{cu_rate:.1f} CUs/h)")
-        print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
+        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image="")
+        print(f"  Provider: {provider.info.display_name} ({provider.info.name})")
+        if provider.info.cost_unit == "cu":
+            cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
+            est_cu = cu_rate * (timeout_secs / 3600)
+            print(f"  GPU:      {gpu_tier} (~{cu_rate:.1f} CUs/h)")
+            print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
+        else:
+            print(f"  GPU:      {gpu_tier} (free quota)")
+            print(f"  Duration: {args.timeout}")
         print()
         prompt_for_confirmation(args.yes)
         code = provider.run(config, keep_alive=args.keep_alive)
@@ -1478,6 +1513,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     selection = resolve_model_selection(args)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename)
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
@@ -1612,7 +1648,7 @@ def cmd_open(args: argparse.Namespace) -> None:
 
 def cmd_extend(args: argparse.Namespace) -> None:
     provider = _resolve_provider(args)
-    if provider.info.name == "colab":
+    if provider.info.external_runner:
         provider.extend()
         sys.exit(1)
 
@@ -1665,16 +1701,18 @@ def _apply_engine(args: argparse.Namespace) -> None:
         os.environ["MODSERVE_ENGINE_HEALTH"] = health
 
 
-def _apply_docker_image(cli_image: str) -> None:
-    """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default."""
-    from src.providers import DEFAULT_DOCKER_IMAGE, get_docker_image
+def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str = "") -> None:
+    """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default.
 
-    if cli_image:
-        os.environ["MODSERVE_IMAGE"] = cli_image
-    elif not os.environ.get("MODSERVE_IMAGE"):
-        configured = get_docker_image()
-        if configured != DEFAULT_DOCKER_IMAGE:
-            os.environ["MODSERVE_IMAGE"] = configured
+    The chosen value may be "auto", which is resolved against `model_name`.
+    """
+    from src.providers import DEFAULT_DOCKER_IMAGE, resolve_docker_image
+
+    choice = cli_image or os.environ.get("MODSERVE_IMAGE", "")
+    engine = os.environ.get("MODSERVE_ENGINE") or "llamacpp"
+    image = resolve_docker_image(model_name, choice, gguf_filename, engine)
+    if cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE:
+        os.environ["MODSERVE_IMAGE"] = image
 
 
 _ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"
@@ -1685,7 +1723,7 @@ _IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; no
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab).",
+        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab, Kaggle).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -1693,10 +1731,11 @@ Examples:
   %(prog)s use modal
   %(prog)s run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
   %(prog)s run --provider colab --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
+  %(prog)s run --provider kaggle --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
   %(prog)s deploy --provider modal --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
   %(prog)s usage --provider colab
 
-First time? Run:  %(prog)s auth --provider modal   (or colab)
+First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
 """,
     )
 
@@ -1731,7 +1770,8 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     deploy_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
     deploy_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
     deploy_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
+    deploy_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
     deploy_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
     deploy_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
     deploy_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
@@ -1761,7 +1801,8 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
     run_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
     run_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=DEFAULT_CTX_SIZE, help=f"Context window in tokens, supports K suffix (default: {DEFAULT_CTX_SIZE})")
+    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
+    run_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
     run_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
     run_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
     run_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
@@ -1799,7 +1840,6 @@ First time? Run:  %(prog)s auth --provider modal   (or colab)
 
     args = parser.parse_args()
     _apply_engine(args)
-    _apply_docker_image(getattr(args, "image", ""))
     args.func(args)
 
 

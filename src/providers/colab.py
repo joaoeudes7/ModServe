@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -37,11 +36,15 @@ COLAB_INFO = ProviderInfo(
     supports_persistent_volumes=False,
     gpu_tiers=COLAB_GPU_TIERS,
     cost_unit="cu",
+    external_runner=True,
+    pip_package="google-colab-cli",
+    login_cmd=("colab", "usage"),  # triggers Google OAuth on first call
 )
 
 _COLAB_SERVER_SCRIPT_TEMPLATE = """\
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -115,6 +118,7 @@ def _build_llama_cmd(binary, model, cfg):
     api_key = os.environ.get("MODSERVE_API_KEY", "")
     if api_key:
         cmd += ["--api-key", api_key]
+    cmd += shlex.split(cfg.get("extra_args", ""))
     return cmd
 
 def _start_cloudflared(port):
@@ -208,10 +212,9 @@ class ColabProvider:
     info: ProviderInfo = COLAB_INFO
 
     def check_available(self) -> bool:
-        if not shutil.which("colab"):
+        if not self.info.find_cli():
             print("  Google Colab CLI (`colab`) not found.")
-            print("  Install: uv tool install google-colab-cli")
-            print("  Or:      pip install google-colab-cli")
+            print(f"  Install: {self.info.install_hint}  (or run `modserve` TUI and press c to connect)")
             return False
         return True
 
@@ -287,6 +290,7 @@ class ColabProvider:
             "dflash_model": config.dflash_model,
             "spec_type": config.spec_type,
             "spec_draft_n_max": config.spec_draft_n_max,
+            "extra_args": config.extra_args,
             "timeout": config.timeout_secs,
         }
         return _COLAB_SERVER_SCRIPT_TEMPLATE.format(

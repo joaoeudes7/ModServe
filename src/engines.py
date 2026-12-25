@@ -6,7 +6,8 @@ from typing import Any
 
 import modal
 
-LLAMACPP_TURBOQUANT_IMAGE = "vito974/llama-cpp-turboquant:server-cuda12"
+from src.providers import AUTO_DOCKER_IMAGE, DEFAULT_DOCKER_IMAGE, DOCKER_IMAGE_PRESETS, image_preset_for
+
 DEFAULT_ENGINE = "llamacpp"
 
 
@@ -55,7 +56,7 @@ class Engine:
 
     @property
     def default_image(self) -> str:
-        return self.image_presets[0][1] if self.image_presets else ""
+        return next((img for _, img in self.image_presets if img != AUTO_DOCKER_IMAGE), "")
 
     def image(self) -> modal.Image:
         ref = os.environ.get("MODSERVE_IMAGE") or self.default_image
@@ -89,13 +90,10 @@ class LlamaCppEngine(Engine):
     supports_kv_slots = True
     supports_speculative = True
     kv_cache_types = ("turbo4", "turbo3", "turbo2", "q8_0", "q4_0", "f16")
-    image_presets = (
-        ("TurboQuant CUDA 12 (default, turbo KV)", LLAMACPP_TURBOQUANT_IMAGE),
-        ("llama.cpp upstream CUDA (q8_0/f16 KV)", "ghcr.io/ggml-org/llama.cpp:server-cuda"),
-    )
+    image_presets = tuple(DOCKER_IMAGE_PRESETS)
 
     def image(self) -> modal.Image:
-        return _runtime_image(os.environ.get("MODSERVE_IMAGE") or LLAMACPP_TURBOQUANT_IMAGE)
+        return _runtime_image(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
 
     def serve_cmd(
         self,
@@ -112,10 +110,12 @@ class LlamaCppEngine(Engine):
         dflash_model: str = "",
         spec_type: str = "ngram-mod",
         spec_draft_n_max: int = 7,
+        extra_args: str = "",
     ) -> list[str]:
         _is_local = model.startswith(("/", ".", "~"))
+        preset = image_preset_for(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
         cmd = [
-            "/app/llama-server",
+            preset.binary if preset else "/app/llama-server",
             "--host", "0.0.0.0",
             "--port", str(port),
             "--n-gpu-layers", str(ngl),
@@ -144,7 +144,23 @@ class LlamaCppEngine(Engine):
         cmd += ["--spec-type", spec_type]
         if api_key:
             cmd += ["--api-key", api_key]
-        return cmd
+        cmd = _drop_flags(cmd, preset.drop_flags if preset else ())
+        return [*cmd, *shlex.split(extra_args)] if extra_args.strip() else cmd
+
+
+def _drop_flags(cmd: list[str], flags: tuple[str, ...]) -> list[str]:
+    """Remove unsupported flags (and their value when the next token isn't a flag)."""
+    out: list[str] = []
+    skip_value = False
+    for i, arg in enumerate(cmd):
+        if skip_value:
+            skip_value = False
+            continue
+        if arg in flags:
+            skip_value = i + 1 < len(cmd) and not cmd[i + 1].startswith("-")
+            continue
+        out.append(arg)
+    return out
 
 
 class CustomEngine(Engine):
@@ -171,7 +187,8 @@ class CustomEngine(Engine):
             for placeholder, value in values.items():
                 token = token.replace(placeholder, value)
             argv.append(token)
-        return argv
+        extra = options.get("extra_args", "")
+        return [*argv, *shlex.split(extra)] if extra.strip() else argv
 
 
 ENGINES: dict[str, Engine] = {

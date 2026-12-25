@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +9,7 @@ from typing import Any
 
 from src.engines import DEFAULT_ENGINE, Engine, get_engine
 from src.providers import (
+    DEFAULT_CTX_LABEL,
     DEFAULT_DOCKER_IMAGE,
     PROVIDERS,
     get_config_path,
@@ -46,18 +46,9 @@ class ProviderStatus:
         return f"[{self.name}: OK]" if self.ready else f"[{self.name}: SETUP]"
 
 
-def _install_hint(provider_name: str) -> str:
-    if provider_name == "modal":
-        return "pip install modal"
-    if provider_name == "colab":
-        return "uv tool install google-colab-cli"
-    return ""
-
-
 def get_provider_status(provider_name: str) -> ProviderStatus:
     provider = PROVIDERS[provider_name]
-    cli_bin = "modal" if provider_name == "modal" else "colab"
-    cli_found = shutil.which(cli_bin) is not None
+    cli_found = provider.info.find_cli() is not None
     authenticated = False
     if cli_found:
         if provider_name == "modal":
@@ -68,6 +59,8 @@ def get_provider_status(provider_name: str) -> ProviderStatus:
                 or os.path.exists(token_toml)
                 or bool(os.environ.get("MODAL_TOKEN_ID"))
             )
+        elif provider_name == "kaggle":
+            authenticated = provider._has_credentials()
         else:
             # google-colab-cli manages OAuth2/ADC on first call
             authenticated = True
@@ -77,7 +70,7 @@ def get_provider_status(provider_name: str) -> ProviderStatus:
         cli_found=cli_found,
         authenticated=authenticated,
         config_path=str(get_provider_config_path(provider_name)),
-        install_hint=_install_hint(provider_name),
+        install_hint=provider.info.install_hint,
     )
 
 
@@ -203,7 +196,7 @@ def get_active_engine() -> Engine:
 
 def save_global_settings(
     default_provider: str,
-    hf_token: str = "",
+    hf_token: str | None = None,
     max_params_b: float | None = None,
     page_size: int | None = None,
     max_age_days: int | None = None,
@@ -211,14 +204,14 @@ def save_global_settings(
     engine: str | None = None,
     engine_cmd: str | None = None,
     engine_health: str | None = None,
+    ctx_size: str | None = None,
+    extra_args: str | None = None,
 ) -> None:
     if default_provider in PROVIDERS:
         save_default_provider(default_provider)
     cfg = load_config()
-    if hf_token:
-        cfg["hf_token"] = hf_token
-    else:
-        cfg.pop("hf_token", None)
+    if hf_token is not None:
+        _set_or_pop(cfg, "hf_token", hf_token.strip())
     if max_params_b is not None and max_params_b > 0:
         cfg["max_params_b"] = max_params_b
     if page_size is not None and page_size > 0:
@@ -238,6 +231,10 @@ def save_global_settings(
         _set_or_pop(cfg, "engine_cmd", engine_cmd.strip())
     if engine_health is not None:
         _set_or_pop(cfg, "engine_health", engine_health.strip())
+    if ctx_size is not None:
+        _set_or_pop(cfg, "ctx_size", ctx_size.strip() if ctx_size.strip() != DEFAULT_CTX_LABEL else "")
+    if extra_args is not None:
+        _set_or_pop(cfg, "extra_args", extra_args.strip())
     save_config(cfg)
 
 
@@ -269,6 +266,8 @@ def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str =
     if info.cost_unit == "cu":
         rate = float(tier.get("cu_per_hour", 0.0))
         return f"~{rate:.1f} CU/h (~{rate * hours:.1f} CU est.)"
+    if info.cost_unit == "free":
+        return "free (quota)"
     rate = float(tier.get("cost_per_hour", 0.0))
     return f"${rate:.2f}/h (${rate * hours:.2f} max)"
 
@@ -293,7 +292,7 @@ def build_run_argv(
     timeout: str = DEFAULT_PRESET_TIMEOUT,
     cache: str = DEFAULT_PRESET_CACHE,
     gguf_filename: str = "",
-    ctx_size: str = "220k",
+    ctx_size: str = "",
     api_key: str = "",
     hf_token: str = "",
     with_cache: bool = True,
@@ -310,10 +309,10 @@ def build_run_argv(
         gpu,
         "--timeout",
         timeout,
-        "--ctx-size",
-        ctx_size,
         "--yes",
     ]
+    if ctx_size:  # empty -> CLI uses the configured default
+        cmd += ["--ctx-size", ctx_size]
     if with_cache:
         cmd += ["--cache-type-k", cache, "--cache-type-v", cache]
     if api_key:
@@ -465,4 +464,6 @@ def fetch_provider_balance(name: str) -> dict[str, str]:
             return {}
         bal = parse_colab_balance((result.stdout or "") + (result.stderr or ""))
         return {"balance": bal} if bal else {}
+    if name == "kaggle":
+        return {"balance": "~30h/wk free"}
     return {}

@@ -54,6 +54,7 @@ _DEV_NGL = "MODSERVE_NGL"
 _DEV_DFLASH = "MODSERVE_DFLASH_MODEL"
 _DEV_SPEC_TYPE = "MODSERVE_SPEC_TYPE"
 _DEV_SPEC_DRAFT_N_MAX = "MODSERVE_SPEC_DRAFT_N_MAX"
+_DEV_EXTRA_ARGS = "MODSERVE_EXTRA_ARGS"
 
 
 def _runtime_engine():
@@ -91,6 +92,7 @@ def _config() -> dict[str, Any]:
         "ngl": int(os.environ.get(_DEV_NGL, sc.get("ngl", 999))),
         "dflash": os.environ.get(_DEV_DFLASH, sc.get("dflash_model", "")),
         "spec_type": os.environ.get(_DEV_SPEC_TYPE, sc.get("spec_type", "ngram-mod")),
+        "extra_args": os.environ.get(_DEV_EXTRA_ARGS, sc.get("extra_args", "")),
         "spec_draft_n_max": int(os.environ.get(_DEV_SPEC_DRAFT_N_MAX, sc.get("spec_draft_n_max", 7))),
     }
 
@@ -147,7 +149,7 @@ def _serve() -> "KVSlotStore | None":
         slot_store = KVSlotStore(_KV_SLOT_PATH, c["model"], key, ttl_seconds=_KV_SLOT_TTL_SECONDS, volume=kv_vol)
         slot_store.cleanup_stale()  # prune stale slots for this model on container start
 
-    cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"])
+    cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"], extra_args=c["extra_args"])
     safe = [arg.replace(c["key"], "<redacted>") if c["key"] else arg for arg in cmd]
     if "--api-key" in safe:
         safe[safe.index("--api-key") + 1] = "<redacted>"
