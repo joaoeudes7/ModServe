@@ -8,16 +8,12 @@ import subprocess
 import tempfile
 from typing import Any
 
-from . import ProviderInfo
+from . import ProviderInfo, machine_tier
 
 # Colab CLI supports: T4, L4, G4, H100, A100 (and CPU when omitted).
 COLAB_GPU_TIERS: dict[str, dict[str, Any]] = {
-    "CPU": {"vram": 64, "cu_per_hour": 0.1, "rank": 0},
-    "T4": {"vram": 16, "cu_per_hour": 1.6, "rank": 1},
-    "L4": {"vram": 24, "cu_per_hour": 4.0, "rank": 2},
-    "G4": {"vram": 24, "cu_per_hour": 4.0, "rank": 2},
-    "A100": {"vram": 40, "cu_per_hour": 10.0, "rank": 3},
-    "H100": {"vram": 80, "cu_per_hour": 13.0, "rank": 4},
+    name: machine_tier(name, cu_per_hour=cu)
+    for name, cu in (("CPU", 0.1), ("T4", 1.6), ("L4", 4.0), ("G4", 4.0), ("A100", 10.0), ("H100", 13.0))
 }
 
 COLAB_SUPPORTED_GPUS = frozenset({"T4", "L4", "G4", "A100", "H100"})

@@ -1,15 +1,15 @@
-# modserve
+# ModServe
 
-Run or deploy any Hugging Face GGUF model as a private OpenAI-compatible API across compute providers (**Modal** and **Google Colab**).
+Run or deploy any Hugging Face GGUF model as a private OpenAI-compatible API across multiple compute providers.
 
-Uses **llama.cpp** with **TurboQuant** KV cache quantization (`vito974/llama-cpp-turboquant:server-cuda12`), **ContextSift** prompt compression, speculative decoding, and persistent KV slot caching on Modal Volumes.
+Uses **llama.cpp** with **TurboQuant** KV cache quantization (`vito974/llama-cpp-turboquant:server-cuda12`), **ContextSift** prompt compression, speculative decoding, and persistent KV slot caching on provider volumes.
 
 ## Providers
 
-Select a provider explicitly with `--provider modal|colab`, via `MODSERVE_PROVIDER`, or save a default with `modserve use <provider>`:
+Select a provider explicitly with `--provider modal|colab|kaggle`, via `MODSERVE_PROVIDER`, or save a default with `modserve use <provider>`:
 
 ```bash
-modserve providers          # Compare Modal vs Google Colab
+modserve providers          # Compare Modal, Google Colab and Kaggle
 modserve use modal          # Save default provider in ~/.config/modserve/config.json
 modserve usage --provider colab
 ```
@@ -174,7 +174,7 @@ KV cache slots are automatically persisted on the `kv-cache` Modal Volume (mount
 | Command | Description |
 |---|---|
 | `providers` | Compare supported providers and show current default |
-| `use <provider>` | Save default provider (`modal` or `colab`) |
+| `use <provider>` | Save default provider (`modal`, `colab` or `kaggle`) |
 | `usage` | Show provider quota/compute-unit usage |
 | `auth` | Authenticate with the selected provider |
 | `run` | Start an inference session |

@@ -30,16 +30,17 @@ DEFAULT_CACHE_TYPE_K = "turbo4"
 DEFAULT_CACHE_TYPE_V = "turbo4"
 DEFAULT_BATCH_SIZE = 8192
 DEFAULT_UBATCH_SIZE = 2048
-GGUF_VRAM_GB_PER_BILLION_PARAMS = 0.75
-GGUF_RUNTIME_OVERHEAD_GB = 2.0
-KV_CACHE_GB_PER_16K = 0.5
-KV_CACHE_FACTOR = {
-    "f16": 1.0,
-    "q8_0": 0.75,
-    "turbo4": 0.85,
-    "turbo3": 0.62,
-    "turbo2": 0.45,
-}
+from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
+    GGUF_RUNTIME_OVERHEAD_GB,
+    GGUF_VRAM_GB_PER_BILLION_PARAMS,
+    KV_CACHE_FACTOR,
+    KV_CACHE_GB_PER_16K,
+    estimate_gguf_vram,
+    estimate_vram_from_file_size,
+    fitting_tiers,
+    sorted_tiers,
+    tier_price,
+)
 OUTPUT_BUFFER_LINES = 5000
 LOG_PARSE_WINDOW = 200
 REMOTE_SYNC_INTERVAL = 30
@@ -87,15 +88,7 @@ AUTH_LOGO = """
   ▝▀▀▀▀▀▀          ▀▀▀▀▀▀▘
 """.strip("\n")
 
-GPU_TIERS = {
-    "CPU": {"vram": 64, "cost_per_hour": 0.10, "rank": 0},
-    "T4": {"vram": 16, "cost_per_hour": 0.59, "rank": 1},
-    "L4": {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
-    "A10G": {"vram": 24, "cost_per_hour": 0.99, "rank": 3},
-    "A100": {"vram": 40, "cost_per_hour": 2.19, "rank": 4},
-    "A100-80GB": {"vram": 80, "cost_per_hour": 2.69, "rank": 5},
-    "H100": {"vram": 80, "cost_per_hour": 3.95, "rank": 6},
-}
+from src.providers.modal import MODAL_GPU_TIERS as GPU_TIERS  # noqa: E402  (Modal machines; other providers pass their own tiers)
 
 GPU_CLASS_MAP = {
     "CPU": "cpu",
@@ -385,28 +378,24 @@ def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str 
     return result
 
 
-def estimate_vram_from_file_size(file_size_gb: float, ctx_size: int = 16384, cache_type: str = "turbo4") -> float:
-    kv_cache_gb = (ctx_size / 16384) * KV_CACHE_GB_PER_16K * KV_CACHE_FACTOR.get(cache_type, 1.0)
-    return file_size_gb + kv_cache_gb + GGUF_RUNTIME_OVERHEAD_GB
+def gpu_tiers_sorted(tiers: dict[str, dict] | None = None) -> list[tuple[str, dict]]:
+    """Tiers of the active provider (default: Modal), smallest/cheapest first."""
+    return sorted_tiers(tiers or GPU_TIERS)
 
 
-def gpu_tiers_sorted() -> list[tuple[str, dict]]:
-    return sorted(GPU_TIERS.items(), key=lambda item: item[1]["rank"])
-
-
-def gpu_tiers_auto() -> list[tuple[str, dict]]:
+def gpu_tiers_auto(tiers: dict[str, dict] | None = None) -> list[tuple[str, dict]]:
     """GPU tiers for automatic recommendation (CPU excluded — opt-in via --cpu)."""
-    return [(n, i) for n, i in gpu_tiers_sorted() if n != "CPU"]
+    return sorted_tiers(tiers or GPU_TIERS, include_cpu=False)
 
 
-def best_gpu_for_vram(required_vram: float) -> tuple[str, dict]:
-    for name, info in gpu_tiers_auto():
-        if required_vram <= info["vram"] * 0.85:
-            return name, info
-    return "H100", GPU_TIERS["H100"]
+def best_gpu_for_vram(required_vram: float, tiers: dict[str, dict] | None = None) -> tuple[str, dict] | None:
+    """Smallest tier that fits `required_vram`, or None when the provider has nothing big enough."""
+    fit = fitting_tiers(tiers or GPU_TIERS, required_vram)
+    return fit[0] if fit else None
 
 
-def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4") -> str:
+def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> str:
+    """Smallest fitting tier of `tiers`; the largest one when none fits (check_gpu_fit then reports it)."""
     if file_size_gb is not None:
         required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type)
     elif params_b is not None:
@@ -414,18 +403,18 @@ def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx
     else:
         return DEFAULT_GPU
 
-    sorted_gpus = gpu_tiers_auto()
-    for name, info in sorted_gpus:
-        if required_vram <= info["vram"] * 0.85:
-            return name
-    return "H100"
+    fit = best_gpu_for_vram(required_vram, tiers)
+    if fit:
+        return fit[0]
+    return gpu_tiers_auto(tiers)[-1][0]
 
 
-def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4") -> tuple[bool, str, str]:
+def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> tuple[bool, str, str]:
     if params_b is None and file_size_gb is None:
         return True, "", ""
 
-    gpu_info = GPU_TIERS.get(gpu)
+    tiers = tiers or GPU_TIERS
+    gpu_info = tiers.get(gpu)
     if not gpu_info:
         return True, "", ""
 
@@ -440,16 +429,17 @@ def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None =
     if required_vram <= available_vram:
         return True, "", ""
 
-    recommended = recommend_gpu(params_b, file_size_gb, ctx_size, cache_type)
-    rec_info = GPU_TIERS.get(recommended, gpu_info)
     message = f"  Model {model_desc} needs ~{math.ceil(required_vram)} GB VRAM.\n  {gpu} has only {gpu_info['vram']} GB."
-    suggestion = f"  Suggested: --gpu {recommended} ({rec_info['vram']} GB, ${rec_info['cost_per_hour']:.2f}/h)"
+    fit = best_gpu_for_vram(required_vram, tiers)
+    if fit is None:
+        biggest = gpu_tiers_auto(tiers)[-1]
+        suggestion = (
+            f"  No machine on this provider fits it (largest: {biggest[0]}, {biggest[1]['vram']} GB).\n"
+            "  Try a smaller quant or --ctx-size, or another provider."
+        )
+    else:
+        suggestion = f"  Suggested: --gpu {fit[0]} ({fit[1]['vram']} GB, {tier_price(fit[1])})"
     return False, message, suggestion
-
-
-def estimate_gguf_vram(params_b: float, ctx_size: int = 16384) -> float:
-    kv_cache_gb = (ctx_size / 16384) * 0.5
-    return params_b * GGUF_VRAM_GB_PER_BILLION_PARAMS + kv_cache_gb + GGUF_RUNTIME_OVERHEAD_GB
 
 
 def get_idle_seconds() -> float:
@@ -476,7 +466,7 @@ _ALLOWED_ENV_VARS = frozenset({
     "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR",
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV",
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
-    "MODERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT", "MODSERVE_IMAGE",
+    "MODSERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT", "MODSERVE_IMAGE",
     "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD", "MODSERVE_ENGINE_HEALTH",
 })
 
@@ -484,7 +474,7 @@ _ALLOWED_ENV_VARS = frozenset({
 def build_modal_env(suffix: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _ALLOWED_ENV_VARS}
     if suffix:
-        env["MODERVE_SUFFIX"] = suffix
+        env["MODSERVE_SUFFIX"] = suffix
     return env
 
 
@@ -645,16 +635,18 @@ def resolve_model_selection(args: argparse.Namespace) -> ModelSelection:
     return ModelSelection(model_name, gguf_model, gguf_filename)
 
 
-def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int) -> tuple[str, float | None]:
+def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, float | None]:
     """Return the least aggressive cache type that fits `gpu`, or (default, None)."""
     from src.providers import DEFAULT_DOCKER_IMAGE, kv_cache_types_for_image
 
     # Most compressed last; only types the active image supports are considered.
-    allowed = kv_cache_types_for_image(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
+    if image is None:
+        image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
+    allowed = kv_cache_types_for_image(image)
     ladder = [c for c in ("turbo4", "turbo3", "turbo2") if c in allowed] or [allowed[0]]
     if file_size_gb is None:
         return ladder[0], None
-    info = GPU_TIERS.get(gpu)
+    info = (tiers or GPU_TIERS).get(gpu)
     if not info:
         return ladder[0], None
     for cache in ladder:
@@ -664,21 +656,31 @@ def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None
     return ladder[0], None
 
 
-def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384) -> tuple[str, str]:
-    """Resolve GPU tier, preferring the cheapest that fits with turboquant cache.
-    Returns (gpu_tier, cache_type)."""
+def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, str]:
+    """Resolve the machine from the active provider's `tiers` (default: Modal), cheapest that fits.
+
+    `image` is the Docker image in use ("" for runners without one). Returns (gpu_tier, cache_type).
+    """
     if not requested_gpu:
         if file_size_gb is not None:
-            for name, _info in gpu_tiers_auto():
-                cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size)
+            for name, _info in gpu_tiers_auto(tiers):
+                cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image)
                 if cache_vram is not None:
                     return name, cache
-        gpu = recommend_gpu(params_b, file_size_gb, ctx_size)
-        cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size)
+        gpu = recommend_gpu(params_b, file_size_gb, ctx_size, tiers=tiers)
+        cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size, tiers, image)
+        if tiers is not None and not force:
+            ok, message, suggestion = check_gpu_fit(params_b, gpu, file_size_gb, ctx_size, cache, tiers)
+            if not ok:
+                print()
+                print(message)
+                print(suggestion)
+                print("\n  To bypass: add --force")
+                sys.exit(1)
         return gpu, cache
 
-    cache, _ = _fit_with_cache(params_b, requested_gpu, file_size_gb, ctx_size)
-    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size, cache)
+    cache, _ = _fit_with_cache(params_b, requested_gpu, file_size_gb, ctx_size, tiers, image)
+    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size, cache, tiers)
     if ok or force:
         return requested_gpu, cache
 
@@ -1415,7 +1417,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     selection = resolve_model_selection(args)
-    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
@@ -1470,8 +1472,9 @@ def cmd_run(args: argparse.Namespace) -> None:
             sys.exit(1)
         selection = resolve_model_selection(args)
         try:
-            requested_gpu = "CPU" if getattr(args, "cpu", False) else (args.gpu or "T4")
-            gpu_tier = provider.normalize_gpu(requested_gpu)
+            requested_gpu = "CPU" if getattr(args, "cpu", False) else (args.gpu or "")
+            if requested_gpu:
+                requested_gpu = provider.normalize_gpu(requested_gpu)
         except ValueError as exc:
             print(f"  {exc}")
             sys.exit(1)
@@ -1481,17 +1484,12 @@ def cmd_run(args: argparse.Namespace) -> None:
             print(f"  Invalid duration: {args.timeout}")
             sys.exit(1)
         model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
-        gpu_vram = provider.info.gpu_tiers.get(gpu_tier, {}).get("vram", 0)
-        if gpu_vram and (model_info.get("file_size_gb") is not None or model_info.get("params_b") is not None):
-            req_vram = (
-                estimate_vram_from_file_size(model_info["file_size_gb"], args.ctx_size, args.cache_type_k)
-                if model_info.get("file_size_gb") is not None
-                else estimate_gguf_vram(model_info["params_b"], args.ctx_size)
-            )
-            if req_vram > gpu_vram * 0.85 and not args.force:
-                print(f"\n  Model needs ~{math.ceil(req_vram)} GB VRAM, but {provider.info.display_name} {gpu_tier} has {gpu_vram} GB.")
-                print("  Try a smaller --ctx-size, a stronger --gpu, or add --force to bypass.\n")
-                sys.exit(1)
+        gpu_tier, cache_type = resolve_gpu_tier(
+            requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"),
+            args.ctx_size, tiers=provider.info.gpu_tiers, image="",
+        )
+        args.cache_type_k = cache_type
+        args.cache_type_v = cache_type
         config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image="")
         print(f"  Provider: {provider.info.display_name} ({provider.info.name})")
         if provider.info.cost_unit == "cu":
@@ -1501,7 +1499,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
         else:
             print(f"  GPU:      {gpu_tier} (free quota)")
-            print(f"  Duration: {args.timeout}")
+            print(f"  Duration: {args.timeout} (spends up to {timeout_secs / 3600:g}h of the weekly quota)")
         print()
         prompt_for_confirmation(args.yes)
         code = provider.run(config, keep_alive=args.keep_alive)
@@ -1513,7 +1511,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     selection = resolve_model_selection(args)
-    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename)
+    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
     except ValueError as exc:
@@ -1691,6 +1689,11 @@ def _apply_engine(args: argparse.Namespace) -> None:
     if name and name not in ENGINES:
         print(f"  Unknown engine '{name}'. Available: {', '.join(ENGINES)}", file=sys.stderr)
         sys.exit(2)
+    if not name:
+        from src.providers import engine_for_image
+
+        image = getattr(args, "image", "") or os.environ.get("MODSERVE_IMAGE", "") or str(cfg.get("docker_image", ""))
+        name = engine_for_image(image, default="") if image else ""
     if name:
         os.environ["MODSERVE_ENGINE"] = name
     cmd = getattr(args, "engine_cmd", "") or os.environ.get("MODSERVE_ENGINE_CMD") or cfg.get("engine_cmd", "")
@@ -1701,7 +1704,12 @@ def _apply_engine(args: argparse.Namespace) -> None:
         os.environ["MODSERVE_ENGINE_HEALTH"] = health
 
 
-def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str = "") -> None:
+def _device(args: argparse.Namespace) -> str:
+    """"cpu" when the run asks for the CPU machine (--cpu or --gpu CPU)."""
+    return "cpu" if getattr(args, "cpu", False) or str(getattr(args, "gpu", "") or "").upper() == "CPU" else "gpu"
+
+
+def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str = "", device: str = "gpu") -> None:
     """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default.
 
     The chosen value may be "auto", which is resolved against `model_name`.
@@ -1710,7 +1718,12 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
 
     choice = cli_image or os.environ.get("MODSERVE_IMAGE", "")
     engine = os.environ.get("MODSERVE_ENGINE") or "llamacpp"
-    image = resolve_docker_image(model_name, choice, gguf_filename, engine)
+    image = resolve_docker_image(model_name, choice, gguf_filename, engine, device)
+    if device == "cpu":
+        from src.providers import image_warnings
+
+        for note in image_warnings(model_name, gguf_filename, device, image):
+            print(f"  ⚠ {note}")
     if cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE:
         os.environ["MODSERVE_IMAGE"] = image
 

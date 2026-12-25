@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from src.sizing import USABLE_VRAM_FRACTION, estimate_gguf_vram, fitting_tiers, sorted_tiers, tier_cost, vram_load
 from src.engines import DEFAULT_ENGINE, Engine, get_engine
 from src.providers import (
     DEFAULT_CTX_LABEL,
@@ -248,6 +249,96 @@ def redact_argv(argv: list[str]) -> list[str]:
     return safe
 
 
+def machine_choices(provider_name: str, include_cpu: bool = False) -> list[str]:
+    """Machines of `provider_name` for the list's left/right switch (smallest first).
+
+    CPU is never picked automatically; with `include_cpu` it is the last stop of the manual cycle.
+    """
+    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    names = [name for name, _ in sorted_tiers(tiers, include_cpu=False)]
+    return [*names, "CPU"] if include_cpu and "CPU" in tiers else names
+
+
+def effective_machine(provider_name: str, preset: dict[str, Any], ctx_size: int) -> str:
+    """Machine a preset runs on for this provider.
+
+    The preset's own GPU is kept only if the provider offers it *and* the model fits there
+    (the preset heuristic ignores context size, so a 9B on a T4 can overflow at 220k).
+    Otherwise pick the cheapest machine of the provider that fits, or its largest one.
+    """
+    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    gpu = str(preset.get("gpu", ""))
+    params_b = preset.get("params_b")
+    need = estimate_gguf_vram(params_b, ctx_size, str(preset.get("cache", "turbo4"))) if params_b is not None else None
+    if gpu in tiers and (need is None or vram_load(need, tiers[gpu]["vram"]) <= 1.0):
+        return gpu
+    choices = machine_choices(provider_name)
+    if need is not None and (fit := fitting_tiers(tiers, need)):
+        return fit[0][0]
+    return choices[-1] if choices else gpu
+
+
+def machine_label(provider_name: str, machine: str) -> str:
+    """Display name with VRAM, so variants of one GPU read apart: "A100 40G" vs "A100 80G"."""
+    tier = PROVIDERS[provider_name].info.gpu_tiers.get(machine)
+    base = machine.split("-")[0]
+    gpus = tier.get("gpus", 1) if tier else 1
+    if machine == "CPU":
+        return f"CPU {tier['vram']:g}G RAM" if tier else machine
+    prefix = f"{gpus}×" if gpus > 1 else ""
+    return f"{prefix}{base} {tier['vram']:g}G" if tier else machine
+
+
+def fit_life(provider_name: str, machine: str, params_b: float | None, ctx_size: int, cache: str) -> tuple[float | None, str]:
+    """Safe-run "life" of a model on a machine: (load ratio, colored bar).
+
+    Bar = headroom left (full = lots of room, empty = no room); text = "GB needed/GB usable" (85% of the VRAM).
+    Green = comfortable, yellow = tight, red = will not fit (needs more than 85% of the VRAM).
+    Unknown size -> (None, dim placeholder).
+    """
+    tier = PROVIDERS[provider_name].info.gpu_tiers.get(machine)
+    if params_b is None or not tier:
+        return None, "[dim]·····  ?      [/]"
+    need_gb = estimate_gguf_vram(params_b, ctx_size, cache)
+    load = vram_load(need_gb, tier["vram"])
+    filled = max(0, min(5, round((1 - min(load, 1.0)) * 5)))  # life left: full bar = lots of headroom
+    color = "#3fa36a" if load <= 0.7 else "#d4a72c" if load <= 1.0 else "#d4574c"
+    usable_gb = tier["vram"] * USABLE_VRAM_FRACTION
+    label = f"{need_gb:.0f}/{usable_gb:.0f}G"  # GB needed / GB usable (85% of the machine's VRAM)
+    return load, f"[{color}]{'█' * filled}{'░' * (5 - filled)}[/] {label:<7s}"
+
+
+VALUE_FAIR_RATIO = 1.6  # up to this multiple of the cheapest fitting machine is "ok"
+
+
+def cost_benefit(provider_name: str, machine: str, params_b: float | None, ctx_size: int, cache: str) -> tuple[str, str]:
+    """Cost-benefit of `machine` for a model, relative to the provider's other machines.
+
+    A machine can fit and still be a poor deal. Among the machines that fit, the cheapest is the
+    reference: "best" is that one (or equal cost), "ok" costs up to 1.6x more, "pricey" more than that.
+    Returns (label, colored text padded to 12 columns).
+    """
+    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    tier = tiers.get(machine)
+    if machine == "CPU":
+        return "cpu", "[#d4a72c]⚠ CPU slow   [/]"
+    if params_b is None or not tier:
+        return "unknown", "[dim]?           [/]"
+    need = estimate_gguf_vram(params_b, ctx_size, cache)
+    if vram_load(need, tier["vram"]) > 1.0:
+        return "nofit", "[dim]—           [/]"  # fit is the FIT column's job; value only ranks machines that fit
+    fitting = [tier_cost(t) for _, t in fitting_tiers(tiers, need)]
+    cheapest = min(fitting) if fitting else 0.0
+    cost = tier_cost(tier)
+    ratio = 1.0 if cost <= cheapest else (cost / cheapest if cheapest > 0 else float("inf"))
+    if ratio <= 1.05:
+        return "best", "[#3fa36a]★ best       [/]"
+    suffix = f"{ratio:.1f}x" if ratio != float("inf") else "paid"
+    if ratio <= VALUE_FAIR_RATIO:
+        return "ok", f"[#8fa396]● ok {suffix:<6s}[/]"
+    return "pricey", f"[#d4a72c]▲ pricey {suffix:<4s}[/]"
+
+
 def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str = "4h") -> str:
     info = PROVIDERS[provider_name].info
     tier = info.gpu_tiers.get(gpu_tier, {})
@@ -267,7 +358,10 @@ def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str =
         rate = float(tier.get("cu_per_hour", 0.0))
         return f"~{rate:.1f} CU/h (~{rate * hours:.1f} CU est.)"
     if info.cost_unit == "free":
-        return "free (quota)"
+        # shows the consumption too: free, but it spends the weekly quota
+        left = getattr(PROVIDERS[provider_name], "cached_quota", lambda: None)()
+        suffix = f" of {left['remaining']:.1f}h GPU left" if left else " of weekly quota"
+        return f"free · up to {hours:g}h{suffix}"
     rate = float(tier.get("cost_per_hour", 0.0))
     return f"${rate:.2f}/h (${rate * hours:.2f} max)"
 
@@ -336,6 +430,9 @@ def parse_params_b(model_id: str) -> float | None:
         return None
 
 
+MIN_RESULTS = 30  # a fetch / "Load more" always asks for at least this many models
+
+
 def gpu_for_params_b(params_b: float | None) -> str:
     """Pick a conservative default GPU tier for a model's parameter count."""
     if params_b is None or params_b <= 14:
@@ -361,7 +458,7 @@ def fetch_trending_gguf_presets(
         api = HfApi(token=get_hf_token() or None)
         kwargs: dict[str, Any] = {
             "sort": "trending_score",
-            "limit": max(limit * 8, 50),
+            "limit": max(limit * 10, 300),  # search/age/size filters drop most hits; look deeper
         }
         if model_format:
             kwargs["filter"] = model_format
@@ -410,7 +507,13 @@ __all__ = [
     "get_active_provider_name",
     "get_all_provider_statuses",
     "get_config_path",
+    "cost_benefit",
+    "fit_life",
     "get_hf_token",
+    "effective_machine",
+    "MIN_RESULTS",
+    "machine_choices",
+    "machine_label",
     "get_max_params_b",
     "get_presets",
     "get_provider_status",
@@ -465,5 +568,15 @@ def fetch_provider_balance(name: str) -> dict[str, str]:
         bal = parse_colab_balance((result.stdout or "") + (result.stderr or ""))
         return {"balance": bal} if bal else {}
     if name == "kaggle":
-        return {"balance": "~30h/wk free"}
+        from src.providers.kaggle import reset_in
+
+        quota = PROVIDERS["kaggle"].quota()
+        if not quota:
+            return {"balance": "~30h GPU/wk"}
+        # same shape as the other providers: amber "spent", green "balance"
+        resets = reset_in(quota["refresh_at"])
+        return {
+            "spent": f"{quota['used']:.1f}h this week",
+            "balance": f"{quota['remaining']:.1f}h GPU" + (f" · resets in {resets}" if resets else ""),
+        }
     return {}

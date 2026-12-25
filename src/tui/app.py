@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import subprocess
@@ -9,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from rich.color import Color, blend_rgb
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -16,13 +18,14 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer, Input, Log, OptionList, Select, Static, TabbedContent, TabPane
 from textual.widgets.option_list import Option
 
-from src.engines import ENGINES
 from src.providers import (
     AUTO_DOCKER_IMAGE,
+    DOCKER_IMAGE_PRESETS,
     DEFAULT_CTX_LABEL,
     DEFAULT_DOCKER_IMAGE,
     PROVIDERS,
     coerce_cache_type,
+    engine_for_image,
     get_default_ctx_size,
     get_docker_image,
     get_extra_args,
@@ -31,6 +34,12 @@ from src.providers import (
 )
 
 from .state import (
+    MIN_RESULTS,
+    effective_machine,
+    machine_label,
+    cost_benefit,
+    fit_life,
+    machine_choices,
     build_run_argv,
     estimate_preset_cost,
     fetch_provider_balance,
@@ -68,6 +77,34 @@ def _bar(crumb: str) -> Static:
     return Static(f"[bold #3fa36a]◆ modserve[/]  [dim]›[/]  {crumb}", classes="topbar")
 
 
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_BRAND = "◆ modserve"
+
+
+def _shimmer(text: str, frame: int, base: str = "#3fa36a", hi: str = "#d6ffe6") -> str:
+    """Rich markup with a bright highlight sweeping across `text` (the "working" shimmer)."""
+    span = len(text) + 8
+    head = frame % span - 4
+    out = []
+    for i, ch in enumerate(text):
+        dist = abs(i - head)
+        color = hi if dist == 0 else "#8fe0b0" if dist == 1 else "#5cc088" if dist == 2 else base
+        out.append(f"[{color}]{ch}[/]")
+    return "[bold]" + "".join(out) + "[/]"
+
+
+
+def _breath(step: int, period: int = 16) -> float:
+    """0..1..0 smooth cycle (cosine), `period` steps long."""
+    return (1 - math.cos(2 * math.pi * (step % period) / period)) / 2
+
+
+def _fade_star(step: int, base: str = "#2f7d53", hi: str = "#d6ffe6") -> str:
+    """The auto-pick star: fades slowly between dim and bright green (nothing else moves)."""
+    color = blend_rgb(Color.parse(base).get_truecolor(), Color.parse(hi).get_truecolor(), _breath(step)).hex
+    return f"[bold {color}]★[/]"
+
+
 _IMAGE_COL = 28  # width of the IMAGE column (shown when docker_image is "auto")
 _PROVIDER_CHOICES = " | ".join(PROVIDERS)
 
@@ -97,15 +134,15 @@ class SettingsScreen(Screen[None]):
         self.active_provider = active_provider
         self._engine = get_active_engine()
         self._image = get_docker_image()
-        self._image_choice = self._choice_for(self._engine, self._image)
+        self._image_choice = self._choice_for(self._image)
 
     @staticmethod
-    def _choice_for(engine: Any, image: str) -> str:
-        return image if image in {i for _, i in engine.image_presets} else _CUSTOM_IMAGE
+    def _choice_for(image: str) -> str:
+        return image if image in {i for _, i in DOCKER_IMAGE_PRESETS} else _CUSTOM_IMAGE
 
     @staticmethod
-    def _image_options(engine: Any) -> list[tuple[str, str]]:
-        return [(label, image) for label, image in engine.image_presets] + [("Custom…", _CUSTOM_IMAGE)]
+    def _image_options() -> list[tuple[str, str]]:
+        return [*DOCKER_IMAGE_PRESETS, ("Custom image…", _CUSTOM_IMAGE)]
 
     def compose(self) -> ComposeResult:
         modal_cfg = load_provider_config("modal")
@@ -133,16 +170,23 @@ class SettingsScreen(Screen[None]):
                 Input(value=get_extra_args(), placeholder="e.g. --jinja --rope-scaling yarn", id="extra-args"),
                 classes="row-2",
             ),
-            Static("Inference engine", classes="field-label"),
+            Static("Docker image  [dim](selects the engine; auto matches by model)[/]", classes="field-label"),
             Select(
-                [(e.label, name) for name, e in ENGINES.items()],
-                value=self._engine.name,
+                self._image_options(),
+                value=self._image_choice,
                 allow_blank=False,
-                id="engine-select",
+                id="docker-select",
+            ),
+            Input(
+                value=self._image
+                if self._image_choice == _CUSTOM_IMAGE and self._image != DEFAULT_DOCKER_IMAGE
+                else "",
+                placeholder="custom image, e.g. myrepo/llama:server-cuda12",
+                id="docker-custom",
             ),
             Static(
-                "[dim]Start command — placeholders: {model} {port} {ctx_size} {api_key}; "
-                "server must listen on {port} (0.0.0.0)[/]",
+                "[dim]Custom image only — optional start command for non-llama.cpp servers. "
+                "Placeholders: {model} {port} {ctx_size} {api_key}; listen on {port} (0.0.0.0)[/]",
                 id="engine-hint",
             ),
             Input(
@@ -155,20 +199,6 @@ class SettingsScreen(Screen[None]):
                 placeholder="health path (default /health)",
                 id="engine-health",
             ),
-            Static("Docker image", classes="field-label"),
-            Select(
-                self._image_options(self._engine),
-                value=self._image_choice,
-                allow_blank=False,
-                id="docker-select",
-            ),
-            Input(
-                value=self._image
-                if self._image_choice == _CUSTOM_IMAGE and self._image != DEFAULT_DOCKER_IMAGE
-                else "",
-                placeholder="custom image, e.g. myrepo/llama:server-cuda12",
-                id="docker-custom",
-            ),
             Static(f"[bold]MODAL[/]  {modal_badge}", classes="section-title"),
             *_gpu_timeout_fields("modal", modal_cfg),
             Static(f"[bold]COLAB[/]  {colab_badge}", classes="section-title"),
@@ -180,29 +210,19 @@ class SettingsScreen(Screen[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self._sync_engine_fields(self._engine.name)
-        self.query_one("#docker-custom", Input).display = self._image_choice == _CUSTOM_IMAGE
+        self._sync_custom_fields(self._image_choice == _CUSTOM_IMAGE)
 
-    def _sync_engine_fields(self, engine_name: str) -> None:
-        is_custom = engine_name == "custom"
-        self.query_one("#engine-hint", Static).display = is_custom
-        self.query_one("#engine-cmd", Input).display = is_custom
-        self.query_one("#engine-health", Input).display = is_custom
+    def _sync_custom_fields(self, is_custom: bool) -> None:
+        for widget_id in ("#docker-custom", "#engine-hint", "#engine-cmd", "#engine-health"):
+            self.query_one(widget_id).display = is_custom
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "engine-select":
-            self._sync_engine_fields(str(event.value))
-            engine = ENGINES[str(event.value)]
-            image_select = self.query_one("#docker-select", Select)
-            image_select.set_options(self._image_options(engine))
-            image_select.value = engine.image_presets[0][1] if engine.image_presets else _CUSTOM_IMAGE
-            return
         if event.select.id != "docker-select":
             return
-        custom = self.query_one("#docker-custom", Input)
-        custom.display = event.value == _CUSTOM_IMAGE
-        if custom.display:
-            custom.focus()
+        is_custom = event.value == _CUSTOM_IMAGE
+        self._sync_custom_fields(is_custom)
+        if is_custom:
+            self.query_one("#docker-custom", Input).focus()
 
     def action_save(self) -> None:
         default_provider = self.query_one("#default-provider", Input).value.strip().lower()
@@ -247,13 +267,12 @@ class SettingsScreen(Screen[None]):
         if not image:
             self.notify("Docker image is empty.", severity="error")
             return
-        engine_name = str(self.query_one("#engine-select", Select).value)
-        engine_cmd = self.query_one("#engine-cmd", Input).value.strip() if engine_name == "custom" else ""
-        engine_health = self.query_one("#engine-health", Input).value.strip() if engine_name == "custom" else ""
-        if engine_name == "custom" and image == DEFAULT_DOCKER_IMAGE:
-            self.notify("Custom engine needs its own Docker image.", severity="error")
-            return
-        if engine_name == "custom" and "{model}" not in engine_cmd:
+        # The engine follows the image; a custom image with a start command runs as the custom engine.
+        is_custom_image = choice == _CUSTOM_IMAGE
+        engine_cmd = self.query_one("#engine-cmd", Input).value.strip() if is_custom_image else ""
+        engine_health = self.query_one("#engine-health", Input).value.strip() if is_custom_image else ""
+        engine_name = "custom" if engine_cmd else engine_for_image(image)
+        if engine_cmd and "{model}" not in engine_cmd:
             self.notify("Custom start command must contain {model} (and listen on {port}).", severity="error")
             return
         save_global_settings(
@@ -506,6 +525,9 @@ class LoginScreen(Screen[None]):
 
     def _done(self, rc: int) -> None:
         self._url = ""
+        invalidate = getattr(PROVIDERS[self.provider_name], "invalidate", None)
+        if invalidate:
+            invalidate()
         if self._after_install:
             self._after_install = False
             self._refresh_status()
@@ -698,7 +720,7 @@ class ConfirmScreen(ModalScreen[bool]):
                 f" it will run with {coerce_cache_type(cache, image)}.[/]\n"
             )
         yield Vertical(
-            Static(f"[bold #3fa36a]Launch this model?[/]\n"),
+            Static("[bold #3fa36a]Launch this model?[/]\n"),
             Static(
                 f"  [bold]{p.get('model_id')}[/]\n"
                 f"  provider [bold]{self.provider}[/]  ·  {gpu}  ·  {timeout}"
@@ -1072,6 +1094,8 @@ class ModserveApp(App[None]):
         Binding("r", "refresh_status", "Re-check"),
         Binding("/", "focus_command", "Command"),
         Binding("ctrl+f", "focus_search", "Search"),
+        Binding("left", "machine_prev", "Machine ◀", show=False),
+        Binding("right", "machine_next", "Machine ▶"),
         Binding("question_mark", "open_help", "Help"),
     ]
 
@@ -1083,10 +1107,19 @@ class ModserveApp(App[None]):
         self._balances: dict[str, dict[str, str]] = {}
         self._page_size = get_page_size()
         self._max_age_days = get_max_age_days()
-        self._trending_limit = self._page_size
+        self._trending_limit = self._load_step()
         self._max_params_b = get_max_params_b()
         self._search_query = ""
         self._visible_models: list[dict[str, Any]] = []
+        self._machine: str | None = None  # None: each row keeps its own preset machine
+        # animation state (see _paint_fx): frame counter + cached strings painted every tick
+        self._fx = 0
+        self._fx_fade = False
+        self._fx_ready = False
+        self._fx_running = 0
+        self._fx_topbar_tail = ""
+        self._fx_header = ""
+        self._row_markers: list[str] = []
         self._loading_trending = False
         self._sessions_screen: SessionsScreen | None = None
 
@@ -1110,11 +1143,16 @@ class ModserveApp(App[None]):
 
     def on_mount(self) -> None:
         self._render_view()
+        self.set_interval(0.12, self._fx_tick)
         self.query_one("#model-list", OptionList).focus()
         if not any(s.ready for s in get_all_provider_statuses()):
             self.push_screen(ConnectScreen())
         self.action_load_trending(silent=True)
         self.refresh_balances()
+
+    def _load_step(self) -> int:
+        """Models per fetch / per "Load more": never fewer than MIN_RESULTS."""
+        return max(self._page_size, MIN_RESULTS)
 
     def refresh_balances(self) -> None:
         def _worker() -> None:
@@ -1130,16 +1168,31 @@ class ModserveApp(App[None]):
         self.query_one("#model-list", OptionList).focus()
 
     def _model_row(self, preset: dict[str, Any]) -> str:
-        gpu = str(preset.get("gpu", "T4"))
+        gpu = self._machine or effective_machine(self.active_provider, preset, parse_ctx_size(get_default_ctx_size()))
         timeout = str(preset.get("timeout", "4h"))
         cache = str(preset.get("cache", "turbo4")) if self._engine.kv_cache_types else "—"
         cost = estimate_preset_cost(self.active_provider, gpu, timeout)
+        _, life = fit_life(
+            self.active_provider, gpu, preset.get("params_b"),
+            parse_ctx_size(get_default_ctx_size()), str(preset.get("cache", "turbo4")),
+        )
         mid = str(preset.get("model_id", ""))
         image = ""
         if self._auto_image():
             resolved = resolve_docker_image(mid, "", str(preset.get("gguf_filename", "")), self._engine.name)
             image = f"{resolved.rsplit('/', 1)[-1]:<{_IMAGE_COL}.{_IMAGE_COL}s}  "
-        return f"{mid:<46.46s}  {gpu:<9s}  {timeout:<4s}  {cache:<6s}  {image}{cost}"
+        _, value = cost_benefit(
+            self.active_provider, gpu, preset.get("params_b"),
+            parse_ctx_size(get_default_ctx_size()), str(preset.get("cache", "turbo4")),
+        )
+        return f"{mid:<46.46s}  {self._gpu_cell(gpu)}  {life}  {value}  {timeout:<4s}  {cache:<6s}  {image}{cost}"
+
+    def _gpu_cell(self, gpu: str) -> str:
+        """Always `< A100 40G >`; the automatic pick adds a star that slowly fades: `< A100 40G ★ >`."""
+        label = machine_label(self.active_provider, gpu)
+        if self._machine:
+            return f"< {label} >".ljust(15)
+        return f"< {label} {_fade_star(self._fx // 2)} >" + " " * max(0, 15 - len(label) - 6)
 
     def _auto_image(self) -> bool:
         """The IMAGE column only shows when the image is chosen per model (auto)."""
@@ -1149,48 +1202,59 @@ class ModserveApp(App[None]):
         statuses = get_all_provider_statuses()
         running = len(self._sessions_screen._panes) if self._sessions_screen else 0
         active_ready = any(s.ready and s.name == self.active_provider for s in statuses)
-        dot = "[#3fa36a]●[/]" if active_ready else "[#d4a72c]○[/]"
         sep = "  [dim]│[/]  "
         self._engine = get_active_engine()
+        self._fx_ready = active_ready
+        self._fx_running = running
         parts = [
-            "[bold #3fa36a]◆ modserve[/]",
-            f"{dot} [bold]{self.active_provider}[/]",
+            f"{{dot}} [bold]{self.active_provider}[/]",
             f"[dim]{self._engine.name}[/]",
+            f"machine [bold]{machine_label(self.active_provider, self._machine) if self._machine else '★ auto'}[/] [dim]◀ ▶[/]",
         ]
         balance = fmt_balance(self._balances.get(self.active_provider, {}))
         if balance:
             parts.append(balance)
         parts += [f"runs: {running}", "[dim]? help[/]"]
-        self.query_one("#topbar", Static).update(sep.join(parts))
+        self._fx_topbar_tail = sep.join(parts)
         self.query_one("#cols", Static).update(
-            f"{'MODEL':<46.46s}  {'GPU':<9s}  {'TTL':<4s}  {'CACHE' if self._engine.kv_cache_types else '':<6s}  "
+            f"{'MODEL':<46.46s}  {'GPU':<15s}  {'FIT (GB)':<13s}  {'VALUE':<12s}  {'TTL':<4s}  {'CACHE' if self._engine.kv_cache_types else '':<6s}  "
             + (f"{'IMAGE':<{_IMAGE_COL}s}  " if self._auto_image() else "")
             + "EST."
         )
 
-        favorites = get_presets()
-        fav_ids = {str(p.get("model_id", "")) for p in favorites}
+        saved = get_presets()
+        fav_ids = {str(p.get("model_id", "")) for p in saved}
+        searching = bool(self._search_query)
+        favorites = [] if searching else saved  # the favorites section only shows without a search term
         self._visible_models = []
         option_list = self.query_one("#model-list", OptionList)
         prev_idx = option_list.highlighted or 0
         option_list.clear_options()
 
-        trending = [p for p in self._trending if str(p.get("model_id", "")) not in fav_ids]
+        trending = self._trending if searching else [p for p in self._trending if str(p.get("model_id", "")) not in fav_ids]
+        self._row_markers = []
         for marker, presets in (("★", favorites), (" ", trending)):
             for p in presets:
                 self._visible_models.append(p)
-                option_list.add_option(Option(f"{marker} {self._model_row(p)}"))
+                # in search results a saved favorite keeps its star, so `f` still reads correctly
+                row_marker = "★" if searching and str(p.get("model_id", "")) in fav_ids else marker
+                self._row_markers.append(row_marker)
+                option_list.add_option(Option(f"{row_marker} {self._model_row(p)}"))
 
         option_list.add_option(Option("  Load more...", id=_LOAD_MORE_ID))
         if self._visible_models:
             option_list.highlighted = min(prev_idx, len(self._visible_models) - 1)
+        if self._fx_fade:  # fresh data: fade the list in instead of snapping
+            self._fx_fade = False
+            option_list.styles.opacity = 0.0
+            option_list.styles.animate("opacity", 1.0, duration=0.35, easing="out_cubic")
 
-        header = f"[bold]FAVORITES & TRENDING (<={int(self._max_params_b)}B · {self._max_age_days}d)[/]"
-        if self._loading_trending:
-            header += "  [yellow]fetching…[/]"
-        elif self._search_query:
+        title = "SEARCH RESULTS" if searching else "FAVORITES & TRENDING"
+        header = f"[bold]{title} (<={int(self._max_params_b)}B · {self._max_age_days}d)[/]"
+        if not self._loading_trending and self._search_query:
             header += f"  [dim]search: {self._search_query!r}[/]"
-        self.query_one("#models-header", Static).update(header)
+        self._fx_header = header
+        self._paint_fx()
 
         provider_lines = [
             rf"  [#d4a72c]○[/] {st.name}: install {st.install_hint} (\[c] connect · \[r] re-check)"
@@ -1199,18 +1263,68 @@ class ModserveApp(App[None]):
         ]
         self.query_one("#providers", Static).update("\n".join(provider_lines))
 
+    def _fx_tick(self) -> None:
+        self._fx += 1
+        self._paint_fx()
+        if self._fx % 2 == 0 and len(self.screen_stack) == 1:
+            self._animate_rows()
+
+    def _animate_rows(self) -> None:
+        """Fade the auto-pick star; only the rows are repainted (no list rebuild)."""
+        if self._machine is not None:
+            return
+        option_list = self.query_one("#model-list", OptionList)
+        count = min(len(self._visible_models), len(self._row_markers), option_list.option_count)
+        for i in range(count):
+            row = f"{self._row_markers[i]} {self._model_row(self._visible_models[i])}"
+            option_list.replace_option_prompt_at_index(i, row)
+
+    def _paint_fx(self) -> None:
+        """Animated bits: brand shimmer while busy, breathing status dot, spinner while fetching."""
+        busy = self._loading_trending or self._fx_running > 0
+        brand = _shimmer(_BRAND, self._fx) if busy else f"[bold #3fa36a]{_BRAND}[/]"
+        if self._fx_ready:
+            dot = "[#3fa36a]●[/]" if (self._fx // 6) % 2 == 0 else "[#2a6e48]●[/]"  # slow breathing
+        else:
+            dot = "[#d4a72c]○[/]"
+        tail = self._fx_topbar_tail.replace("{dot}", dot)
+        self.query_one("#topbar", Static).update(f"{brand}  [dim]│[/]  {tail}")
+        header = self._fx_header
+        if self._loading_trending:
+            spin = _SPINNER[self._fx % len(_SPINNER)]
+            header += f"  [#d4a72c]{spin} fetching…[/]"
+        self.query_one("#models-header", Static).update(header)
+
     def _selected_preset(self) -> dict[str, Any]:
         option_list = self.query_one("#model-list", OptionList)
         idx = option_list.highlighted
         if idx is not None and 0 <= idx < len(self._visible_models):
-            return self._visible_models[idx]
-        return get_presets()[0]
+            preset = self._visible_models[idx]
+        else:
+            preset = get_presets()[0]
+        gpu = self._machine or effective_machine(self.active_provider, preset, parse_ctx_size(get_default_ctx_size()))
+        return {**preset, "gpu": gpu}
+
+    def _cycle_machine(self, step: int) -> None:
+        """◀ ▶ walk the active provider's machines; the first stop is "per-model" (each row's own)."""
+        if len(self.screen_stack) > 1:
+            return
+        stops: list[str | None] = [None, *machine_choices(self.active_provider)]
+        current = stops.index(self._machine) if self._machine in stops else 0
+        self._machine = stops[(current + step) % len(stops)]
+        self._render_view()
+
+    def action_machine_next(self) -> None:
+        self._cycle_machine(1)
+
+    def action_machine_prev(self) -> None:
+        self._cycle_machine(-1)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id != "model-list":
             return
         if event.option_id == _LOAD_MORE_ID:
-            self._trending_limit += self._page_size
+            self._trending_limit += self._load_step()
             self.action_load_trending()
             return
         self.action_launch_preset()
@@ -1240,7 +1354,7 @@ class ModserveApp(App[None]):
         if event.input.id == "search":
             event.stop()
             self._search_query = event.value.strip()
-            self._trending_limit = self._page_size
+            self._trending_limit = self._load_step()
             self.query_one("#model-list", OptionList).focus()
             self.action_load_trending()
             return
@@ -1265,7 +1379,7 @@ class ModserveApp(App[None]):
             self.action_open_picker()
         elif cmd == "search":
             self._search_query = arg
-            self._trending_limit = self._page_size
+            self._trending_limit = self._load_step()
             self.query_one("#search", Input).value = arg
             self.action_load_trending()
         elif cmd in ("size", "limit", "days"):
@@ -1369,7 +1483,7 @@ class ModserveApp(App[None]):
         else:
             self._max_age_days = int(val)
             save_fetch_settings(max_age_days=self._max_age_days)
-        self._trending_limit = self._page_size
+        self._trending_limit = self._load_step()
         self.action_load_trending()
 
     def action_focus_command(self) -> None:
@@ -1397,7 +1511,7 @@ class ModserveApp(App[None]):
         option_list = self.query_one("#model-list", OptionList)
         idx = option_list.highlighted
         if idx is not None and idx == len(self._visible_models):
-            self._trending_limit += self._page_size
+            self._trending_limit += self._load_step()
             self.action_load_trending()
             return
         preset = self._selected_preset()
@@ -1431,6 +1545,7 @@ class ModserveApp(App[None]):
             return
         idx = names.index(self.active_provider) if self.active_provider in names else 0
         next_name = names[(idx + 1) % len(names)]
+        self._machine = None  # machines differ per provider
         self.active_provider = next_name
         self._render_view()
         if not get_provider_status(next_name).ready:
@@ -1471,6 +1586,7 @@ class ModserveApp(App[None]):
                     )
                 return
             self._trending = presets
+            self._fx_fade = True
             self.call_from_thread(self._render_view)
             if not silent:
                 self.call_from_thread(self.notify, f"Loaded {len(presets)} model(s) (<={int(max_b)}B).")

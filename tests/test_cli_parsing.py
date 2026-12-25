@@ -117,7 +117,7 @@ class TestMakeUrl:
 
     def test_dev_process_uses_session_specific_app(self):
         env = cli.build_modal_serve_dev_env("prod", "blue", "L4")
-        assert env["MODERVE_SUFFIX"] == "prod-blue"
+        assert env["MODSERVE_SUFFIX"] == "prod-blue"
 
     def test_extract_modal_dev_base_url(self):
         lines = [

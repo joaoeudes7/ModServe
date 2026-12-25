@@ -81,7 +81,7 @@ class TestEndToEnd:
 
         env = os.environ.copy()
         env.update({
-            "MODERVE_SUFFIX": suffix,
+            "MODSERVE_SUFFIX": suffix,
             "MODSERVE_TARGET_CLASS": target_cls,
             "MODSERVE_SESSION": sess_id,
         })
@@ -162,6 +162,6 @@ class TestEndToEnd:
         print(f"  GPU:    {GPU}")
         print()
         print(f"  curl {deployment['base']}/v1/chat/completions \\")
-        print(f"    -H 'Content-Type: application/json' \\")
-        print(f"    -d '{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'")
+        print("    -H 'Content-Type: application/json' \\")
+        print("    -d '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")
         print("=" * 65)

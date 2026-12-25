@@ -216,7 +216,7 @@ class TestSmallCliFlows:
             cli,
             "build_modal_serve_dev_env",
             lambda suffix, sid, gpu_tier: {
-                "MODERVE_SUFFIX": suffix,
+                "MODSERVE_SUFFIX": suffix,
                 "MODSERVE_SESSION": sid,
                 "MODSERVE_TARGET_CLASS": gpu_tier.lower(),
             } if suffix else {
@@ -259,7 +259,7 @@ class TestSmallCliFlows:
             f"{cli.MODAL_ROOT}",
         ]
         assert captured["kwargs"]["env"] == {
-            "MODERVE_SUFFIX": "prod",
+            "MODSERVE_SUFFIX": "prod",
             "MODSERVE_SESSION": "blue",
             "MODSERVE_TARGET_CLASS": "t4",
             "MODSERVE_MODEL_ID": "org/model",
@@ -277,7 +277,7 @@ class TestSmallCliFlows:
 
         env = cli.build_modal_deploy_env("prod")
 
-        assert env["MODERVE_SUFFIX"] == "prod"
+        assert env["MODSERVE_SUFFIX"] == "prod"
         assert "MODSERVE_TARGET_CLASS" not in env
         assert "MODSERVE_MODEL_ID" not in env
 
@@ -299,7 +299,7 @@ class TestSmallCliFlows:
 
         env = cli.build_modal_deploy_env("prod")
 
-        assert env["MODERVE_SUFFIX"] == "prod"
+        assert env["MODSERVE_SUFFIX"] == "prod"
         assert env["MODSERVE_SESSION"] == "current"
         assert env["MODSERVE_TARGET_CLASS"] == "l4"
         assert env["MODSERVE_MODEL_ID"] == "org/model"

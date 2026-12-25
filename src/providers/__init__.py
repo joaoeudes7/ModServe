@@ -35,6 +35,7 @@ class ImagePreset:
     match: tuple[str, ...] = ()
     # KV cache types this image's llama-server accepts (first = preferred default).
     kv_cache_types: tuple[str, ...] = STANDARD_KV_TYPES
+    device: str = "gpu"  # "gpu" (CUDA build) or "cpu" (no CUDA needed)
     binary: str = "/app/llama-server"  # server executable inside the image
     drop_flags: tuple[str, ...] = ()  # llama-server flags this fork does not understand
 
@@ -44,6 +45,7 @@ class ImagePreset:
 IMAGE_PRESETS: tuple[ImagePreset, ...] = (
     ImagePreset("TurboQuant CUDA 12 (default, turbo KV)", DEFAULT_DOCKER_IMAGE, kv_cache_types=TURBO_KV_TYPES),
     ImagePreset("llama.cpp upstream CUDA (q8_0/f16 KV)", "ghcr.io/ggml-org/llama.cpp:server-cuda"),
+    ImagePreset("llama.cpp upstream CPU (slow, no GPU)", "ghcr.io/ggml-org/llama.cpp:server", device="cpu"),
     ImagePreset(
         "Ternary Bonsai 2.5 27B CUDA (PTQ1_0/PQ2_0)",
         "mhald/ternary-bonsai-27b-gguf-llamacpp-cuda",
@@ -63,14 +65,35 @@ DOCKER_IMAGE_PRESETS: list[tuple[str, str]] = [
 ]
 
 
-def select_image_preset(model_name: str = "", gguf_filename: str = "", engine: str = "llamacpp") -> ImagePreset | None:
-    """First preset for `engine` whose `match` hits the model name/format, else the engine fallback."""
+def select_image_preset(model_name: str = "", gguf_filename: str = "", engine: str = "llamacpp", device: str = "gpu") -> ImagePreset | None:
+    """First preset for `engine`/`device` whose `match` hits the model name/format, else the fallback."""
     haystack = f"{model_name} {gguf_filename}".lower()
-    candidates = [p for p in IMAGE_PRESETS if p.engine == engine]
+    candidates = [p for p in IMAGE_PRESETS if p.engine == engine and p.device == device]
     for preset in candidates:
         if any(pattern in haystack for pattern in preset.match):
             return preset
     return next((p for p in candidates if not p.match), None)
+
+
+def image_warnings(model_name: str, gguf_filename: str, device: str, image: str) -> list[str]:
+    """Plain-text warnings for running `image` on `device` (shown by the CLI and the TUI)."""
+    if device != "cpu":
+        return []
+    notes = [
+        "CPU-only run: expect a few tokens/s (memory is system RAM, not VRAM). Best for small or 1-bit models.",
+    ]
+    preset = image_preset_for(image)
+    if preset is not None and preset.device != "cpu":
+        notes.append(f"Image {image} is a CUDA build and will not start without a GPU; pick the CPU image.")
+    haystack = f"{model_name} {gguf_filename}".lower()
+    for fork in IMAGE_PRESETS:
+        if fork.device == "gpu" and fork.match and any(pat in haystack for pat in fork.match):
+            notes.append(
+                f"This model's format needs the '{fork.label}' fork, which has no CPU build; "
+                "the upstream CPU image may fail to load it."
+            )
+            break
+    return notes
 
 
 def kv_cache_types_for_image(image: str) -> tuple[str, ...]:
@@ -85,6 +108,12 @@ def image_preset_for(image: str) -> ImagePreset | None:
     return next((p for p in IMAGE_PRESETS if p.image == image), None)
 
 
+def engine_for_image(image: str, default: str = "llamacpp") -> str:
+    """Engine that runs `image`: its preset's engine; custom/unknown images use `default`."""
+    preset = image_preset_for(image)
+    return preset.engine if preset else default
+
+
 def coerce_cache_type(cache: str, image: str) -> str:
     """`cache` if the image supports it, else the image's preferred type."""
     allowed = kv_cache_types_for_image(image)
@@ -96,6 +125,7 @@ def resolve_docker_image(
     configured_image: str = "",
     gguf_filename: str = "",
     engine: str = "llamacpp",
+    device: str = "gpu",
 ) -> str:
     """Resolve the Docker image for a model.
 
@@ -105,8 +135,76 @@ def resolve_docker_image(
     choice = (configured_image or get_docker_image()).strip()
     if choice.lower() != AUTO_DOCKER_IMAGE:
         return choice
-    preset = select_image_preset(model_name, gguf_filename, engine)
+    preset = select_image_preset(model_name, gguf_filename, engine, device)
     return preset.image if preset else DEFAULT_DOCKER_IMAGE
+
+
+@dataclass(frozen=True)
+class MachineSpec:
+    """Hardware facts for one GPU/CPU machine, shared by every provider that offers it.
+
+    Providers add only pricing (see ``machine_tier``). ``None`` means "not known": calculations
+    that need the field are skipped instead of guessing. Figures are public vendor specs (per GPU).
+    """
+
+    vram_gb: int
+    rank: int  # capability order used to pick the smallest machine that fits
+    mem_bw_gbps: float | None = None  # memory bandwidth; bounds decode speed
+    fp16_tflops: float | None = None  # dense tensor FP16; bounds prompt-processing speed
+    arch: str = ""  # architecture / compute capability
+
+
+MACHINE_SPECS: dict[str, MachineSpec] = {
+    "CPU": MachineSpec(64, 0),
+    "T4": MachineSpec(16, 1, 320, 65, "Turing sm75"),
+    "L4": MachineSpec(24, 2, 300, 121, "Ada sm89"),
+    "G4": MachineSpec(24, 2),  # Colab G4: VRAM kept from earlier config; other specs unverified
+    "A10G": MachineSpec(24, 3, 600, 125, "Ampere sm86"),
+    "A100": MachineSpec(40, 4, 1555, 312, "Ampere sm80"),
+    "A100-80GB": MachineSpec(80, 5, 2039, 312, "Ampere sm80"),
+    "H100": MachineSpec(80, 6, 3350, 989, "Hopper sm90"),
+}
+
+
+def machine_tier(
+    name: str,
+    *,
+    vram: int | None = None,
+    rank: int | None = None,
+    count: int = 1,
+    **pricing: Any,
+) -> dict[str, Any]:
+    """Tier entry for `name`: catalog specs + provider pricing.
+
+    ``count`` > 1 models multi-GPU machines (VRAM is the total; bandwidth stays per GPU).
+    A machine missing from the catalog must pass ``vram=`` and ``rank=`` itself.
+    """
+    spec = MACHINE_SPECS.get(name)
+    if spec is None and (vram is None or rank is None):
+        raise ValueError(f"Custom machine {name!r} needs explicit vram= and rank=")
+    spec = spec or MachineSpec(0, 0)
+    tier: dict[str, Any] = {
+        "vram": (vram if vram is not None else spec.vram_gb * count),
+        "rank": rank if rank is not None else spec.rank,
+        "gpus": count,
+        **pricing,
+    }
+    for key, value in (("mem_bw_gbps", spec.mem_bw_gbps), ("fp16_tflops", spec.fp16_tflops), ("arch", spec.arch)):
+        if value:
+            tier[key] = value
+    return tier
+
+
+def estimate_decode_tps(tier: dict[str, Any], active_weights_gb: float, efficiency: float = 0.6) -> float | None:
+    """Rough decode tokens/s: memory bandwidth / bytes read per token.
+
+    ``active_weights_gb`` is the weight data touched per token (the whole file for dense models,
+    only the active experts for MoE). Returns None when the machine's bandwidth is unknown.
+    """
+    bw = tier.get("mem_bw_gbps")
+    if not bw or active_weights_gb <= 0:
+        return None
+    return bw * efficiency / active_weights_gb
 
 
 @dataclass(frozen=True)

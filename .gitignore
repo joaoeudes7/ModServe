@@ -14,3 +14,11 @@ dist/
 .modal.toml
 .local/
 .commandcode/
+
+# tooling / secrets
+.codegraph/
+.claude/
+kaggle.json
+*.pem
+.env.*
+!.env.example

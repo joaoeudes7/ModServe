@@ -289,3 +289,56 @@ def test_ctx_and_extra_args_settings_roundtrip(tmp_path, monkeypatch) -> None:
     assert cmd[-3:] == ["--jinja", "--rope-scaling", "yarn"]
     save_global_settings("modal", ctx_size="220k", extra_args="")
     assert get_extra_args() == ""
+
+
+def test_machine_choices_and_fit_life() -> None:
+    from src.tui.state import fit_life, machine_choices
+
+    assert machine_choices("kaggle") == ["T4"]
+    assert machine_choices("modal")[0] == "T4" and "CPU" not in machine_choices("modal")
+    load, bar = fit_life("modal", "A100", 35.0, 32000, "turbo4")  # ~21 GB weights+kv on 40 GB
+    assert load is not None and load < 1.0 and "3fa36a" in bar or "d4a72c" in bar
+    load, bar = fit_life("kaggle", "T4", 35.0, 220000, "turbo4")
+    assert load is not None and load > 1.0 and "d4574c" in bar  # does not fit on a T4
+    assert fit_life("modal", "A100", None, 32000, "turbo4")[0] is None
+
+
+def test_cost_benefit_relative_to_other_machines() -> None:
+    from src.tui.state import cost_benefit
+
+    # 7B model: fits everywhere, cheapest fit is the T4 -> A100/H100 are poor deals
+    assert cost_benefit("modal", "T4", 7.0, 32000, "turbo4")[0] == "best"
+    assert cost_benefit("modal", "H100", 7.0, 32000, "turbo4")[0] == "pricey"
+    # 35B model: T4 can't hold it; A100 is the cheapest fit, 80GB/H100 cost more
+    assert cost_benefit("modal", "T4", 35.0, 32000, "turbo4")[0] == "nofit"
+    assert cost_benefit("modal", "A100", 35.0, 32000, "turbo4")[0] == "best"
+    assert cost_benefit("modal", "A100-80GB", 35.0, 32000, "turbo4")[0] == "ok"  # 2.69/2.19
+    assert cost_benefit("modal", "H100", 35.0, 32000, "turbo4")[0] == "pricey"
+    assert cost_benefit("kaggle", "T4", 7.0, 32000, "turbo4")[0] == "best"  # free, only option
+    assert cost_benefit("modal", "A100", None, 32000, "turbo4")[0] == "unknown"
+
+
+def test_machine_label_tells_variants_apart() -> None:
+    from src.tui.state import machine_label
+
+    assert machine_label("modal", "A100") == "A100 40G"
+    assert machine_label("modal", "A100-80GB") == "A100 80G"
+    assert machine_label("modal", "Unknown") == "Unknown"
+
+
+def test_effective_machine_uses_provider_machines() -> None:
+    from src.tui.state import effective_machine
+
+    big = {"gpu": "A100-80GB", "params_b": 35.0, "cache": "turbo4"}
+    assert effective_machine("modal", big, 32000) == "A100-80GB"  # offered by Modal: kept
+    colab = effective_machine("colab", big, 32000)
+    assert colab in ("A100", "H100") and colab != "A100-80GB"  # Colab has no 80GB A100
+    assert effective_machine("kaggle", {"gpu": "A10G", "params_b": 7.0}, 32000) == "T4"
+
+
+def test_effective_machine_upgrades_when_preset_gpu_overflows() -> None:
+    from src.tui.state import effective_machine
+
+    nine_b = {"gpu": "T4", "params_b": 9.0, "cache": "turbo4"}
+    assert effective_machine("modal", nine_b, 220000) != "T4"  # 9B @220k does not fit 16 GB
+    assert effective_machine("modal", nine_b, 8000) == "T4"  # short context: preset kept

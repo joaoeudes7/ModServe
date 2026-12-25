@@ -18,7 +18,16 @@ modserve run --engine custom \
 - The server must listen on `{port}` and answer `GET /health` (override with the
   `engine_health` config key / `MODSERVE_ENGINE_HEALTH`).
 - KV cache options, KV slot persistence and speculative decoding are **off** for it.
-- Settings (`s` in the TUI) has the same fields: engine, command, health path, image.
+- Settings (`s` in the TUI) has no engine dropdown: **the engine follows the Docker image**. Each
+  row of `IMAGE_PRESETS` (`src/providers/__init__.py`) names its engine; a custom image runs as
+  `llamacpp` unless you give it a start command (then it runs as `custom`).
+
+## Image ↔ engine ↔ model map (auto-select)
+
+`IMAGE_PRESETS` is the single source of truth. Each preset has `engine`, `match` (substrings of the
+model name / GGUF filename such as `bonsai` or `iq2_kt`), `kv_cache_types`, `binary` and
+`drop_flags`. With `docker_image: auto` the first matching preset for the engine wins, else the
+engine's fallback preset. The TUI shows the picked image in an IMAGE column.
 
 Config keys (global config file): `engine`, `engine_cmd`, `engine_health`,
 `docker_image`. Precedence: CLI flag > environment (`MODSERVE_ENGINE`,

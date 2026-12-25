@@ -3,17 +3,21 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import tempfile
+import threading
+import time
 import webbrowser
 from typing import Any
 
-from . import ProviderInfo
+from . import ProviderInfo, machine_tier
 
 KAGGLE_GPU_TIERS: dict[str, dict[str, Any]] = {
-    "CPU": {"vram": 30, "cu_per_hour": 0.0, "rank": 0},
-    "T4": {"vram": 16, "cu_per_hour": 0.0, "rank": 1},
+    "CPU": machine_tier("CPU", vram=30, cu_per_hour=0.0),  # Kaggle CPU kernels have 30 GB RAM
+    # Kaggle's `NvidiaTeslaT4` accelerator is "GPU T4 x2" (CLI help): two 16 GB cards, split by llama.cpp
+    "T4": machine_tier("T4", count=2, cu_per_hour=0.0),
 }
 KAGGLE_ACCELERATOR = "NvidiaTeslaT4"
 
@@ -32,7 +36,7 @@ KAGGLE_INFO = ProviderInfo(
     gpu_tiers=KAGGLE_GPU_TIERS,
     cost_unit="free",
     external_runner=True,
-    login_cmd=("kaggle", "config", "view"),
+    login_cmd=("kaggle", "auth", "login"),
     pip_package="kaggle",
 )
 
@@ -234,6 +238,59 @@ if __name__ == "__main__":
 """
 
 
+_CONFIG_CACHE: dict[str, Any] = {"at": 0.0, "out": None}
+_QUOTA_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+
+
+def _hours(text: Any) -> float:
+    return float(str(text).strip().rstrip("h") or 0)
+
+
+def parse_quota(raw: str) -> dict[str, Any] | None:
+    """GPU row of `kaggle quota --format json` -> {used, remaining, total (hours), refresh_at}."""
+    try:
+        rows = json.loads(raw)
+        gpu = next(r for r in rows if str(r.get("resource", "")).upper() == "GPU")
+        return {
+            "used": _hours(gpu["used"]),
+            "remaining": _hours(gpu["remaining"]),
+            "total": _hours(gpu["total"]),
+            "refresh_at": str(gpu.get("refreshAt", "")),
+        }
+    except (ValueError, StopIteration, KeyError, TypeError, AttributeError):
+        return None
+
+
+def reset_in(refresh_at: str) -> str:
+    """"23h" / "45m" until the quota resets ('' when unknown)."""
+    from datetime import datetime, timezone
+
+    try:
+        delta = datetime.fromisoformat(refresh_at) - datetime.now(timezone.utc)
+    except ValueError:
+        return ""
+    minutes = int(delta.total_seconds() // 60)
+    if minutes <= 0:
+        return ""
+    return f"{minutes // 60}h" if minutes >= 90 else f"{minutes}m"
+
+
+_PUBLIC_URL_RE = re.compile(r"Public URL:\s*(https://\S+)")
+
+
+def find_public_url(line: str) -> str:
+    """Tunnel URL from a kernel log line ('' if the line has none)."""
+    match = _PUBLIC_URL_RE.search(line)
+    return match.group(1) if match else ""
+
+
+def quota_label(quota: dict[str, Any] | None) -> str:
+    """"29.6h left of 30h" (or a generic note when the quota could not be read)."""
+    if not quota:
+        return "~30h/wk free"
+    return f"{quota['remaining']:.1f}h left of {quota['total']:.0f}h"
+
+
 class KaggleProvider:
     info: ProviderInfo = KAGGLE_INFO
 
@@ -256,15 +313,74 @@ class KaggleProvider:
                 pass
         return "", ""
 
+    def _token_auth(self) -> bool:
+        """Kaggle CLI 2.x token auth: KAGGLE_API_TOKEN or ~/.kaggle/access_token."""
+        if os.environ.get("KAGGLE_API_TOKEN", "").strip():
+            return True
+        token = self._kaggle_json_path().parent / "access_token"
+        return token.is_file() and bool(token.read_text(encoding="utf-8", errors="ignore").strip())
+
+    def _cli_config(self) -> str | None:
+        """`kaggle config view` output when the CLI is authenticated (OAuth cache included), else None.
+
+        Cached briefly because the TUI re-checks status on every render.
+        """
+        now = time.monotonic()
+        if _CONFIG_CACHE["at"] and now - _CONFIG_CACHE["at"] < 30:
+            return _CONFIG_CACHE["out"]
+        out: str | None = None
+        cli = self.info.find_cli()
+        if cli:
+            try:
+                res = subprocess.run([cli, "config", "view"], capture_output=True, text=True, timeout=15)
+                out = res.stdout if res.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired):
+                out = None
+        _CONFIG_CACHE.update(at=now, out=out)
+        return out
+
+    def invalidate(self) -> None:
+        """Forget the cached auth and quota checks (call after login or a run)."""
+        _CONFIG_CACHE.update(at=0.0, out=None)
+        _QUOTA_CACHE.update(at=0.0, value=None)
+
+    def cached_quota(self) -> dict[str, Any] | None:
+        """Last GPU quota seen, without running anything (safe to call while rendering)."""
+        return _QUOTA_CACHE["value"]
+
+    def quota(self) -> dict[str, Any] | None:
+        """Weekly GPU quota from `kaggle quota`: hours used/remaining/total + reset time.
+
+        Cached for 60 s. None when the CLI is missing, signed out, or the output is unreadable.
+        """
+        now = time.monotonic()
+        if _QUOTA_CACHE["at"] and now - _QUOTA_CACHE["at"] < 60:
+            return _QUOTA_CACHE["value"]
+        value: dict[str, Any] | None = None
+        cli = self.info.find_cli()
+        if cli:
+            try:
+                res = subprocess.run([cli, "quota", "--format", "json"], capture_output=True, text=True, timeout=20)
+                if res.returncode == 0:
+                    value = parse_quota(res.stdout)
+            except (OSError, subprocess.SubprocessError):
+                value = None
+        _QUOTA_CACHE.update(at=now, value=value)
+        return value
+
     def _has_credentials(self) -> bool:
-        return all(self._credentials())
+        return all(self._credentials()) or self._token_auth() or self._cli_config() is not None
 
     def _resolve_username(self) -> str:
-        return self._credentials()[0]
+        user = self._credentials()[0]
+        if user:
+            return user
+        match = re.search(r"username\W+([\w.-]+)", self._cli_config() or "", re.IGNORECASE)
+        return match.group(1) if match else ""
 
     def _cli_env(self) -> dict[str, str]:
         user, key = self._credentials()
-        return {**os.environ, "KAGGLE_USERNAME": user, "KAGGLE_KEY": key}
+        return {**os.environ, "KAGGLE_USERNAME": user, "KAGGLE_KEY": key} if user and key else dict(os.environ)
 
     def check_available(self) -> bool:
         if not self.info.find_cli():
@@ -278,8 +394,8 @@ class KaggleProvider:
             return False
         if not self._has_credentials():
             print("  Kaggle credentials not found.")
-            print("  Place your API token at ~/.kaggle/kaggle.json (chmod 600),")
-            print("  or set KAGGLE_USERNAME / KAGGLE_KEY.")
+            print("  Sign in with:  kaggle auth login   (or the TUI: press c, pick kaggle)")
+            print("  Or set KAGGLE_API_TOKEN / save the token to ~/.kaggle/access_token.")
             print("  Note: Phone verification is required on Kaggle for GPU + Internet access.")
             return False
         return True
@@ -287,11 +403,11 @@ class KaggleProvider:
     def auth(self) -> None:
         if not self.check_available():
             return
-        print("  Kaggle CLI uses ~/.kaggle/kaggle.json or KAGGLE_USERNAME/KAGGLE_KEY env vars.")
-        print("  Generate an API token at: https://www.kaggle.com/settings")
+        print("  Sign in with `kaggle auth login` (OAuth), or set KAGGLE_API_TOKEN / ~/.kaggle/access_token.")
+        print("  Tokens: https://www.kaggle.com/settings/api")
         print("  Note: Phone verification is required for GPU and Internet access in kernels.")
         print()
-        subprocess.run(["kaggle", "config", "view"])
+        subprocess.run([self.info.find_cli() or "kaggle", "auth", "login"])
 
     def normalize_gpu(self, gpu_tier: str) -> str:
         gpu = (gpu_tier or "").upper()
@@ -360,8 +476,21 @@ class KaggleProvider:
 
         username = self._resolve_username()
         if not username:
-            print("  Could not determine Kaggle username (env or ~/.kaggle/kaggle.json).")
+            print("  Could not determine Kaggle username (run `kaggle auth login`).")
             return 1
+
+        if self.normalize_gpu(config.gpu_tier) != "CPU":
+            quota = self.quota()
+            if quota:
+                wanted_h = config.timeout_secs / 3600
+                print(f"  GPU quota: {quota_label(quota)} this week (resets {quota['refresh_at'][:10]})")
+                if quota["remaining"] <= 0:
+                    print("  Weekly GPU quota is used up; wait for the reset or use another provider.")
+                    return 1
+                if wanted_h > quota["remaining"]:
+                    print(f"  This run asks for up to {wanted_h:.1f}h but only {quota['remaining']:.1f}h of quota is left.")
+                    print(f"  Re-run with --timeout {max(1, int(quota['remaining'] * 60))}m or less.")
+                    return 1
 
         metadata = self.build_metadata(config.sid, username, config.gpu_tier)
         script_source = self.generate_server_script(config)
@@ -372,7 +501,7 @@ class KaggleProvider:
             meta_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
             script_path.write_text(script_source, encoding="utf-8")
 
-            push_cmd = self.build_push_cmd(staging_dir, config.gpu_tier)
+            push_cmd = self.build_push_cmd(staging_dir, config.gpu_tier) + ["-t", str(config.timeout_secs)]
             print(f"  Pushing Kaggle kernel 'modserve-{config.sid}' ({config.gpu_tier})...")
             print(f"  $ {' '.join(shlex.quote(p) for p in push_cmd)}")
             result = subprocess.run(push_cmd, env=self._cli_env())
@@ -380,10 +509,43 @@ class KaggleProvider:
                 print("  Failed to push Kaggle kernel.")
                 return result.returncode
 
+        self.invalidate()  # quota changed
         kernel_url = f"https://www.kaggle.com/code/{username}/modserve-{config.sid}"
         print(f"  Kernel URL: {kernel_url}")
+        # same output shape as Modal/Colab: the endpoint, once the tunnel is up
+        public = self._wait_for_public_url(f"{username}/modserve-{config.sid}")
+        if public:
+            print(f"  URL:  {public}")
+            print(f"  API:  {public}/v1/chat/completions")
+        else:
+            print("  Endpoint not ready yet (the first llama.cpp build can take ~10 min).")
+            print(f"  Follow it with: kaggle kernels logs -f {username}/modserve-{config.sid}")
         print(f"  Open in browser: modserve open --provider kaggle --session {config.sid}")
         return 0
+
+    def _wait_for_public_url(self, ref: str, wait_secs: int = 600) -> str:
+        """Follow the kernel log until the tunnel URL appears (or `wait_secs` pass)."""
+        cli = self.info.find_cli()
+        if not cli:
+            return ""
+        print("  Waiting for the endpoint (Ctrl+C to stop waiting; the kernel keeps running)...")
+        try:
+            proc = subprocess.Popen([cli, "kernels", "logs", "-f", ref], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=self._cli_env())
+        except OSError:
+            return ""
+        timer = threading.Timer(wait_secs, proc.kill)
+        timer.start()
+        try:
+            for line in proc.stdout or []:
+                url = find_public_url(line)
+                if url:
+                    return url
+        except KeyboardInterrupt:
+            return ""
+        finally:
+            timer.cancel()
+            proc.kill()
+        return ""
 
     def deploy(self) -> None:
         print("  `deploy` is not supported on Kaggle.")
@@ -398,21 +560,31 @@ class KaggleProvider:
     def ps(self) -> None:
         if not self.ensure_auth():
             return
-        subprocess.run(["kaggle", "kernels", "list", "--mine"], env=self._cli_env())
+        subprocess.run([self.info.find_cli() or "kaggle", "kernels", "list", "--mine", "-s", "modserve-"], env=self._cli_env())
 
     def cancel(self, sid: str) -> None:
-        print("  `cancel` is not supported via the Kaggle CLI.")
-        print(f"  Stop kernel 'modserve-{sid}' manually in the Kaggle web UI.")
+        """Stops the run by deleting its (modserve-*) kernel, like `colab stop` / Modal cancel."""
+        if not self.ensure_auth():
+            return
+        username = self._resolve_username()
+        if not username or not sid:
+            print("  Could not determine the Kaggle username or session.")
+            return
+        subprocess.run([self.info.find_cli() or "kaggle", "kernels", "delete", f"{username}/modserve-{sid}", "-y"], env=self._cli_env())
+        self.invalidate()
 
     def open(self, sid: str) -> None:
         username = self._resolve_username()
         if not username:
-            print("  Could not determine Kaggle username (env or ~/.kaggle/kaggle.json).")
+            print("  Could not determine Kaggle username (run `kaggle auth login`).")
             return
         url = f"https://www.kaggle.com/code/{username}/modserve-{sid}"
         webbrowser.open(url)
         print(f"  Opened: {url}")
 
     def usage(self) -> None:
-        print("  Kaggle GPU quota (~30h/week free) is shown in your account settings:")
-        print("    https://www.kaggle.com/settings")
+        quota = self.quota()
+        if quota:
+            print(f"  Kaggle GPU quota: {quota['used']:.2f}h used, {quota_label(quota)} (resets {quota['refresh_at'][:10]})")
+        else:
+            print("  Could not read the quota (`kaggle quota`). It is also shown at https://www.kaggle.com/settings")

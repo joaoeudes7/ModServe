@@ -14,9 +14,10 @@ import modal
 try:
     from engines import ENGINES, get_engine
 except ImportError:
-    from src.engines import ENGINES, get_engine  # type: ignore[import-not-found]
+    from src.engines import ENGINES, get_engine  # type: ignore[import-not-found]  # noqa: F401  (ENGINES re-exported for tests)
 
-_SUFFIX = os.environ.get("MODERVE_SUFFIX", "")
+# MODERVE_SUFFIX is a legacy typo, still read so existing deploys keep working.
+_SUFFIX = os.environ.get("MODSERVE_SUFFIX") or os.environ.get("MODERVE_SUFFIX", "")
 app = modal.App(f"llm-{_SUFFIX}" if _SUFFIX else "llm")
 engine = get_engine()  # build time: MODSERVE_ENGINE env (selected by the CLI)
 sessions = modal.Dict.from_name("llm-sessions", create_if_missing=True)

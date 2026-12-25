@@ -6,11 +6,11 @@ product
 
 ## Users
 
-Devs and ML engineers who work in the terminal. They want to deploy any Hugging Face model as a private OpenAI-compatible API on Modal without configuring infrastructure. Their context: fast iteration, minimal config, maximum signal.
+Devs and ML engineers who work in the terminal. They want to deploy any Hugging Face model as a private OpenAI-compatible API on any supported provider without configuring infrastructure. Their context: fast iteration, minimal config, maximum signal.
 
 ## Product Purpose
 
-Deploy instantâneo de qualquer modelo Hugging Face como API OpenAI-compatível no Modal. Um comando sobe, um dashboard acompanha, um Ctrl+C desce.
+Deploy instantâneo de qualquer modelo Hugging Face como API OpenAI-compatível no provider de sua escolha. Um comando sobe, um dashboard acompanha, um Ctrl+C desce.
 
 ## Brand Personality
 

@@ -1,3 +1,3 @@
-"""Backward-compatible entrypoint for the Modal app."""
+"""Backward-compatible entrypoint for the serverless app."""
 
 from src.app import *  # noqa: F403

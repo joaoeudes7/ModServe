@@ -4,16 +4,14 @@ import os
 import subprocess
 from typing import Any
 
-from . import ProviderInfo
+from . import ProviderInfo, machine_tier
 
 MODAL_GPU_TIERS: dict[str, dict[str, Any]] = {
-    "CPU": {"vram": 64, "cost_per_hour": 0.10, "rank": 0},
-    "T4": {"vram": 16, "cost_per_hour": 0.59, "rank": 1},
-    "L4": {"vram": 24, "cost_per_hour": 0.80, "rank": 2},
-    "A10G": {"vram": 24, "cost_per_hour": 0.99, "rank": 3},
-    "A100": {"vram": 40, "cost_per_hour": 2.19, "rank": 4},
-    "A100-80GB": {"vram": 80, "cost_per_hour": 2.69, "rank": 5},
-    "H100": {"vram": 80, "cost_per_hour": 3.95, "rank": 6},
+    name: machine_tier(name, cost_per_hour=cost)
+    for name, cost in (
+        ("CPU", 0.10), ("T4", 0.59), ("L4", 0.80), ("A10G", 0.99),
+        ("A100", 2.19), ("A100-80GB", 2.69), ("H100", 3.95),
+    )
 }
 
 MODAL_INFO = ProviderInfo(
