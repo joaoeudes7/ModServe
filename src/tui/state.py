@@ -253,7 +253,6 @@ def fetch_trending_gguf_presets(
         models = api.list_models(
             filter="gguf",
             sort="trending_score",
-            direction=-1,
             limit=max(limit * 6, 30),
         )
     except Exception:

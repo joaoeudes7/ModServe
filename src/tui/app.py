@@ -10,6 +10,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.suggester import SuggestFromList
 from textual.widgets import Footer, Header, Input, Log, Static
 
 from src.providers import PROVIDERS
@@ -330,7 +331,25 @@ class ModserveApp(App[None]):
             Static("", id="presets"),
             Static("", id="providers"),
             Static("", id="footer-info"),
-            Input(placeholder="/run  /provider colab  /trending  /settings  /ps  /usage  /quit", id="cmd-input"),
+            Input(
+                placeholder="/run  /provider colab  /trending  /settings  /ps  /usage  /quit",
+                suggester=SuggestFromList(
+                    [
+                        "/run",
+                        "/provider modal",
+                        "/provider colab",
+                        "/trending",
+                        "/settings",
+                        "/model",
+                        "/ps",
+                        "/usage",
+                        "/connect",
+                        "/quit",
+                    ],
+                    case_sensitive=False,
+                ),
+                id="cmd-input",
+            ),
         )
         yield Footer()
 
