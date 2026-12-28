@@ -31,6 +31,16 @@ estimate_decode_tps(tier, active_weights_gb, efficiency=0.6) -> float | None
 | Modal | CPU T4 L4 A10G A100 A100-80GB H100 → `cost_per_hour` (USD) |
 | Colab | CPU T4 L4 G4 A100 H100 → `cu_per_hour` (compute units) |
 | Kaggle | CPU (30 GB), T4 = 2×T4 32 GB → `cu_per_hour: 0` (free quota) |
+| RunPod | RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100-80GB, H100 → `cost_per_hour` (USD, from live catalog) |
+| Vast.ai | RTX 4060 Ti, RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100, A100-80GB, H100 → `cost_per_hour` (USD, from live offers) |
+
+RunPod tiers come from `GET /v2/catalog/gpus?include=AVAILABILITY&product=POD` (`refresh_catalog`),
+matched by exact `gpu.id`; tiers missing from the catalog are dropped. Cost uses `price.secure`, else
+`price.community`; availability is `availability != "NONE"`.
+
+Vast.ai tiers come from `POST /api/v0/bundles` (`refresh_catalog`), matched by `gpu_name` (A100 40GB
+vs 80GB by `gpu_ram`); each tier keeps its cheapest offer's all-in hourly price (`dph_total`, which
+already includes disk for the searched `disk_gb`, default 50 GB). Tiers with no offers are dropped.
 
 ## 2. Fit (does it run?)
 
@@ -79,6 +89,65 @@ the model fits; otherwise the cheapest machine that fits; otherwise the provider
 Shown as `↗ spent 0.4h this week  ◉ balance 29.6h GPU · resets in 19h`. `run` refuses when the
 quota is 0 or the requested `--timeout` exceeds what is left, and passes `-t <secs>` to the push.
 
-## 6. Images and engines
+## 6. RunPod price ceilings and proxy
+
+`runpod.py` defaults the max hourly price by GPU VRAM (`default_max_price`):
+
+| VRAM | Default max |
+|---|---|
+| ≤24 GB | $0.80/h |
+| ≤48 GB | $1.50/h |
+| >48 GB | $4.00/h |
+
+Override with `--max-price USD`, `max_price` in the RunPod provider config, or `max_price` in the
+global config. `selection_tiers` keeps only available tiers at or under the ceiling unless a GPU was
+requested explicitly; `price_problem` reports a requested GPU over the ceiling. Automatic GPU choice
+for RunPod sorts fitting tiers by price first (`cheapest_gpu`).
+
+The model endpoint is the Pod's public proxy URL, `https://<pod-id>-<port>.proxy.runpod.net`. The
+proxy is public and times out after 100 s, so an endpoint API key is required; `run` generates one
+when `--api-key` is empty and passes it to the container as `LLAMA_API_KEY`.
+
+This provider has not been tested with a real paid Pod.
+
+## 7. Vast.ai offers, ceilings and tunnel
+
+`vast.py` defaults the max hourly price by GPU VRAM (RunPod uses higher $0.80/$1.50/$4.00 ceilings):
+
+| VRAM | Default max |
+|---|---|
+| ≤24 GB | $0.60/h |
+| ≤48 GB | $1.20/h |
+| >48 GB | $3.00/h |
+
+Override with `--max-price USD`, `max_price` in the Vast.ai provider config, or `max_price` in the
+global config. `selection_tiers`/`price_problem` reuse the shared ceiling helpers; automatic GPU
+choice for Vast.ai sorts fitting tiers by price first (`cheapest_gpu`).
+
+`select_offers` (pure, no HTTP) filters offers: supported LLM GPU tier, 1 GPU, ≥16 GB VRAM, VRAM
+for the model from `sizing.py`, CUDA for the image (12.8 on RTX 5090), `rentable`, verified,
+reliability ≥0.98, disk space ≥ `disk_gb`, `direct_port_count` ≥1, and all-in hourly price
+(`dph_total`, GPU + storage) under the ceiling. Offers are ranked by estimated session total from
+`estimate_offer_cost`: GPU + storage over the timeout, plus model download time and one-off
+transfer (`inet_down_cost` × model size) when the model size is known. Upload bandwidth is included
+only when `inet_up_cost` is zero; otherwise the total is labelled as excluding upload bandwidth
+because response traffic is unknown. GPU and storage per hour come from
+`search.gpuCostPerHour`/`search.diskHour` for display only; they are not added to `dph_total`.
+`refresh_catalog` uses only offers that pass the same eligibility filters as `run` (not the price
+cap), so catalog prices cannot come from rejected offers. Instances bill until destroyed; `run`
+destroys on exit, timeout, signal or failed health check, keeps tracking/retrying the destroy if
+that first destroy fails, and an `onstart` watchdog retries a timed destroy at timeout + 120 s.
+The `onstart` monitor also destroys the instance if `llama-server` exits, and the CLI polls
+`/health` during the session to destroy the instance when the server stops responding.
+
+Direct ports are plain HTTP, so the endpoint API key is mandatory (`LLAMA_API_KEY`) and HTTPS
+comes from a `cloudflared` quick tunnel (`https://<name>.trycloudflare.com`) started in the
+instance from a pinned `cloudflared` release verified by SHA256; the URL is read from instance
+logs (`MODSERVE_TUNNEL=` marker or URL match). `run` generates and prints the endpoint key when
+none is given and stores it in the 0600 local session record so `launch --session` works.
+
+This provider has not been tested with a real paid instance.
+
+## 8. Images and engines
 
 See [ENGINES.md](ENGINES.md): `IMAGE_PRESETS` maps model name / format → image → engine.

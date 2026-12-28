@@ -140,8 +140,14 @@ class SessionConfig:
     sift: bool = True
     max_containers: int = 1
     extra_args: str = ""
-    capacity_wait: int = 0  # Colab: seconds to keep asking for a GPU Google has none of
-    fallback_gpus: tuple[str, ...] = ()  # Colab: then try these, in order (only those the model fits)
+    capacity_wait: int = 0  # Colab/Vast.ai/RunPod: seconds to keep retrying when capacity/offers are missing
+    fallback_gpus: tuple[str, ...] = ()  # Colab/RunPod: then try these, in order (only those the model fits)
+    image: str = ""  # Docker image in use (RunPod Pod; empty for Modal/notebook providers)
+    file_size_gb: float | None = None  # weights size for download/transfer cost estimates
+    required_vram_gb: float = 0.0  # model VRAM from sizing.py (Vast.ai offer selection)
+    gpu_filter: str = ""  # canonical --gpu filter when the user asked for one
+    max_price: str = ""  # --max-price override for marketplace providers
+    yes: bool = False  # --yes: skip the provider's own offer confirmation
 
     @property
     def ngl(self) -> int:
@@ -173,6 +179,8 @@ class SessionConfig:
         }
         if self.extra_args:
             payload["extra_args"] = self.extra_args
+        if self.image:
+            payload["image"] = self.image
         # Engine selection is only recorded when set, so default sessions keep the legacy shape.
         for key, env in (("engine", "MODSERVE_ENGINE"), ("engine_cmd", "MODSERVE_ENGINE_CMD"), ("engine_health", "MODSERVE_ENGINE_HEALTH")):
             if os.environ.get(env):
@@ -588,6 +596,7 @@ def session_config_from_record(sid: str, record: dict[str, Any]) -> SessionConfi
         spec_draft_n_max=record.get("spec_draft_n_max", 7),
         sift=record.get("sift", record.get("headroom", True)),
         extra_args=record.get("extra_args", ""),
+        image=record.get("image", ""),
     )
 
 
@@ -724,20 +733,28 @@ def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None
     return fit_cache(file_size_gb, ctx_size, info["vram"], allowed, dims)
 
 
-def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None, dims: Any = None, cache_request: str = "auto") -> tuple[str, str]:
+def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None, dims: Any = None, cache_request: str = "auto", cheapest: bool = False) -> tuple[str, str]:
     """Resolve the machine from the active provider's `tiers` (default: Modal), cheapest that fits.
 
     `image` is the Docker image in use ("" for runners without one). Returns (gpu_tier, cache_type).
     """
     if not requested_gpu:
+        ordered = sorted(gpu_tiers_auto(tiers), key=lambda nt: (tier_cost(nt[1]), nt[1]["rank"])) if cheapest else gpu_tiers_auto(tiers)
         if file_size_gb is not None:
-            for name, _info in gpu_tiers_auto(tiers):
+            for name, _info in ordered:
                 cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image, dims, cache_request)
                 if cache_vram is not None:
                     return name, cache
         # Nothing fit the auto ladder: recommend with the cache type this image/request really uses, not a stale default.
         fallback_cache, _ = _fit_with_cache(params_b, "", file_size_gb, ctx_size, tiers, image, dims, cache_request)
-        gpu = recommend_gpu(params_b, file_size_gb, ctx_size, fallback_cache, tiers=tiers, dims=dims)
+        if cheapest:
+            gpu = next(
+                (name for name, _info in ordered
+                 if check_gpu_fit(params_b, name, file_size_gb, ctx_size, fallback_cache, tiers, dims)[0]),
+                ordered[-1][0] if ordered else recommend_gpu(params_b, file_size_gb, ctx_size, fallback_cache, tiers=tiers, dims=dims),
+            )
+        else:
+            gpu = recommend_gpu(params_b, file_size_gb, ctx_size, fallback_cache, tiers=tiers, dims=dims)
         cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size, tiers, image, dims, cache_request)
         if not force:
             ok, message, suggestion = check_gpu_fit(params_b, gpu, file_size_gb, ctx_size, cache, tiers, dims)
@@ -762,7 +779,7 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
     sys.exit(1)
 
 
-def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int, file_size_gb: float | None = None, image: str | None = None) -> SessionConfig:
+def build_session_config(args: argparse.Namespace, selection: ModelSelection, timeout_secs: int, gpu_tier: str, port: int, file_size_gb: float | None = None, image: str | None = None, store_image: str = "", required_vram_gb: float = 0.0, gpu_filter: str = "") -> SessionConfig:
     """`image` is the Docker image in use; pass "" for runners without one (Colab/Kaggle: upstream llama-server)."""
     from src.providers import DEFAULT_DOCKER_IMAGE, coerce_cache_type
 
@@ -797,6 +814,12 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
         spec_draft_n_max=getattr(args, "spec_draft_n_max", 7),
         sift=getattr(args, "sift", True),
         max_containers=1,
+        image=store_image,
+        file_size_gb=file_size_gb,
+        required_vram_gb=required_vram_gb,
+        gpu_filter=gpu_filter,
+        max_price=str(getattr(args, "max_price", "") or ""),
+        yes=bool(getattr(args, "yes", False)),
     )
 
 
@@ -1546,7 +1569,7 @@ def cmd_providers(args: argparse.Namespace) -> None:
     )
 
     default_provider = load_default_provider() or os.environ.get(PROVIDER_ENV_VAR, "") or "(none)"
-    table = Table(title="Supported Providers", expand=True)
+    table = Table(title="Supported Providers", expand=True, padding=(0, 0))
     table.add_column("Aspect", style="bold")
     providers = list_providers()
     for p in providers:
@@ -1624,23 +1647,26 @@ def _preflight(args: argparse.Namespace, selection: ModelSelection) -> None:
         sys.exit(1)
 
 
-def _fallback_gpus(args: argparse.Namespace, provider: Any, config: SessionConfig, model_info: dict[str, Any]) -> tuple[str, ...]:
-    """GPUs to try when Google has none of the requested one, keeping what the model fits.
+def _fallback_gpus(args: argparse.Namespace, provider: Any, config: SessionConfig, model_info: dict[str, Any], tiers: dict[str, dict] | None = None) -> tuple[str, ...]:
+    """GPUs to try when the provider has none of the requested one, keeping what the model fits.
 
-    From --fallback-gpu, $MODSERVE_GPU_FALLBACK or `gpu_fallback` in config.json; `auto` (the default) means every
-    other GPU of the provider, cheapest first, and `none` disables it.
+    From --fallback-gpu, $MODSERVE_GPU_FALLBACK or the provider's saved `gpu_fallback` (legacy config.json key for
+    Colab); `auto` (the default) means every other GPU of the provider, cheapest first, and `none` disables it.
     """
     from src.providers import fallback_gpu_candidates, resolve_gpu_fallback_setting
 
     provider_name = provider.info.name
+    check_tiers = tiers if tiers is not None else provider.info.gpu_tiers
     _source, mode, gpus, invalid = resolve_gpu_fallback_setting(getattr(args, "fallback_gpu", ""), provider_name)
     for bad in invalid:
         print(f"  Fallback ignored: unknown GPU {bad!r} for {provider_name}")
     usable: list[str] = []
     for gpu in fallback_gpu_candidates(provider_name, config.gpu_tier, mode=mode, gpus=gpus):
+        if gpu not in check_tiers or check_tiers[gpu].get("available") is False:
+            continue
         fits = args.force or check_gpu_fit(
             model_info["params_b"], gpu, model_info.get("file_size_gb"), config.ctx_size, config.ctk,
-            provider.info.gpu_tiers, model_info.get("dims"),
+            check_tiers, model_info.get("dims"),
         )[0]
         if fits:
             usable.append(gpu)
@@ -1749,37 +1775,123 @@ def cmd_run(args: argparse.Namespace) -> None:
         except ValueError:
             print(f"  Invalid duration: {args.timeout}")
             sys.exit(1)
-        from src.providers import TURBO_CUDA_IMAGE
+        uses_image = provider.info.uses_docker_image
+        image = ""
+        if uses_image:
+            from src.providers import resolve_docker_image
 
-        if getattr(args, "dflash_model", ""):  # DFlash-2 is mainline only: the TurboQuant fork has no `draft-dflash2`
-            for attr in ("cache_type_k", "cache_type_v"):
-                if str(getattr(args, attr, "")).startswith("turbo"):
-                    print(f"  DFlash-2 needs mainline llama.cpp: KV {getattr(args, attr)} -> auto (no TurboQuant).")
-                    setattr(args, attr, "auto")
-        vm_image = (
-            TURBO_CUDA_IMAGE
-            if any(str(getattr(args, a, "")).startswith("turbo") for a in ("cache_type_k", "cache_type_v"))
-            else ""
-        )
+            _ensure_dflash_image(args, device=_device(args))
+            _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
+            choice = getattr(args, "image", "") or os.environ.get("MODSERVE_IMAGE", "")
+            image = os.environ.get("MODSERVE_IMAGE") or resolve_docker_image(
+                selection.model_name, choice, selection.gguf_filename,
+                os.environ.get("MODSERVE_ENGINE") or "llamacpp", _device(args),
+            )
+            image_for_fit = image
+        else:
+            from src.providers import TURBO_CUDA_IMAGE
+
+            if getattr(args, "dflash_model", ""):  # DFlash-2 is mainline only: the TurboQuant fork has no `draft-dflash2`
+                for attr in ("cache_type_k", "cache_type_v"):
+                    if str(getattr(args, attr, "")).startswith("turbo"):
+                        print(f"  DFlash-2 needs mainline llama.cpp: KV {getattr(args, attr)} -> auto (no TurboQuant).")
+                        setattr(args, attr, "auto")
+            image_for_fit = (
+                TURBO_CUDA_IMAGE
+                if any(str(getattr(args, a, "")).startswith("turbo") for a in ("cache_type_k", "cache_type_v"))
+                else ""
+            )
         _preflight(args, selection)
         model_info = print_model_estimate(selection.model_name, args.hf_token or get_default_hf_token(), selection.gguf_filename, getattr(args, "dflash_model", ""))
         _warn_new_arch(selection.model_name, args.hf_token or get_default_hf_token())
-        _apply_kv_profile(args, vm_image)
+        _apply_kv_profile(args, image_for_fit)
+        max_price = getattr(args, "max_price", "")
+        if max_price and provider.info.cost_unit == "usd":
+            from src.providers import configured_max_price
+
+            try:
+                configured_max_price(provider.info.name, max_price)
+            except ValueError as exc:
+                print(f"  {exc}")
+                sys.exit(1)
+        refresh_catalog = getattr(provider, "refresh_catalog", None)
+        if refresh_catalog is not None:
+            try:
+                refresh_catalog()
+            except Exception as exc:
+                print(f"  {exc}")
+                sys.exit(1)
+        try:
+            if getattr(provider, "price_problem", None) is not None and requested_gpu:
+                problem = provider.price_problem(requested_gpu, max_price)
+                if problem:
+                    print(f"  {problem}")
+                    sys.exit(1)
+            if hasattr(provider, "selection_tiers"):
+                tiers_for_resolve = provider.selection_tiers(max_price, only_available=not bool(requested_gpu))
+            else:
+                tiers_for_resolve = provider.info.gpu_tiers
+        except ValueError as exc:
+            print(f"  {exc}")
+            sys.exit(1)
+        if not tiers_for_resolve:
+            print(f"  No {provider.info.display_name} GPU fits the max hourly price. Raise --max-price or set `max_price` in the provider config.")
+            sys.exit(1)
         gpu_tier, cache_type = resolve_gpu_tier(
             requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"),
-            args.ctx_size, tiers=provider.info.gpu_tiers, image=vm_image, dims=model_info.get("dims"), cache_request=getattr(args, "cache_type_k", "auto"),
+            args.ctx_size, tiers=tiers_for_resolve, image=image_for_fit, dims=model_info.get("dims"), cache_request=getattr(args, "cache_type_k", "auto"),
+            cheapest=provider.info.cheapest_gpu,
         )
         args.cache_type_k = cache_type
         if getattr(args, "cache_type_v", "auto") in ("auto", ""):
             args.cache_type_v = cache_type
-        _print_fit_breakdown(model_info, gpu_tier, cache_type, args.ctx_size, provider.info.gpu_tiers)
-        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image=vm_image)
+        _print_fit_breakdown(model_info, gpu_tier, cache_type, args.ctx_size, tiers_for_resolve)
+        if provider.info.requires_endpoint_api_key and not getattr(args, "api_key", ""):
+            import secrets
+            args.api_key = secrets.token_urlsafe(24)
+            print(f"  Generated an API key for this endpoint: {args.api_key}")
+        from src.sizing import estimate_gguf_vram, estimate_vram_from_file_size
+
+        required_vram_gb = 0.0
+        if model_info.get("file_size_gb") is not None:
+            required_vram_gb = estimate_vram_from_file_size(
+                model_info["file_size_gb"], args.ctx_size, cache_type, model_info.get("dims"),
+            )
+        elif model_info.get("params_b") is not None:
+            required_vram_gb = estimate_gguf_vram(
+                model_info["params_b"], args.ctx_size, cache_type, model_info.get("dims"),
+            )
+        config = build_session_config(
+            args, selection, timeout_secs, gpu_tier, args.port,
+            file_size_gb=model_info.get("file_size_gb"),
+            image=image_for_fit, store_image=image if uses_image else "",
+            required_vram_gb=required_vram_gb,
+            gpu_filter=requested_gpu if getattr(args, "gpu", "") else "",
+        )
+        try:
+            capacity_wait = parse_duration(getattr(args, "capacity_wait", "0"))
+        except ValueError:
+            capacity_wait = 0
+        config = dataclasses.replace(config, capacity_wait=capacity_wait)
         print(f"  Provider: {provider.info.display_name} ({provider.info.name})")
+        tier = provider.info.gpu_tiers.get(gpu_tier, {})
         if provider.info.cost_unit == "cu":
-            cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
+            cu_rate = tier.get("cu_per_hour", 0)
             est_cu = cu_rate * (timeout_secs / 3600)
             print(f"  GPU:      {gpu_tier} (~{cu_rate:.1f} CUs/h)")
             print(f"  Duration: {args.timeout} (~{est_cu:.1f} CUs est.)")
+        elif provider.info.cost_unit == "usd" and callable(getattr(provider, "estimate_cost", None)):
+            from src.providers import format_cost_estimate, provider_cost_estimate
+
+            est = provider_cost_estimate(
+                provider, gpu_tier, timeout_secs, model_size_gb=model_info.get("file_size_gb"),
+            )
+            print(f"  GPU:      {gpu_tier} ({format_cost_estimate(est)})")
+            print(f"  Duration: {args.timeout}")
+        elif provider.info.cost_unit == "usd":
+            rate = float(tier.get("cost_per_hour", 0.0))
+            print(f"  GPU:      {gpu_tier} (${rate:.2f}/h)")
+            print(f"  Duration: {args.timeout} (${rate * timeout_secs / 3600:.2f} max)")
         else:
             print(f"  GPU:      {gpu_tier} (free quota)")
             print(f"  Duration: {args.timeout} (spends up to {timeout_secs / 3600:g}h of the weekly quota)")
@@ -1790,17 +1902,20 @@ def cmd_run(args: argparse.Namespace) -> None:
             needed = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0) * timeout_secs / 3600
             if balance is not None and balance < needed:  # not fatal: the free tier has 0 CUs and still gets a T4
                 print(f"  ⚠ {balance:.1f} CUs left, this run needs about {needed:.1f}: it may stop before the timeout.")
-            try:
-                wait = parse_duration(getattr(args, "capacity_wait", "0"))
-            except ValueError:
-                wait = 0
             fallbacks = _fallback_gpus(args, provider, config, model_info)
             if fallbacks:  # shown before the confirmation: a fallback may cost more per hour
                 rates = ", ".join(f"{g} ~{provider.info.gpu_tiers[g].get('cu_per_hour', 0):.1f} CUs/h" for g in fallbacks)
                 print(f"  If Google has no {gpu_tier}: {rates}  (--fallback-gpu none disables)")
-            config = dataclasses.replace(config, capacity_wait=wait, fallback_gpus=fallbacks)
+            config = dataclasses.replace(config, fallback_gpus=fallbacks)
+        elif provider.info.supports_gpu_fallback:
+            fallbacks = _fallback_gpus(args, provider, config, model_info, tiers=tiers_for_resolve)
+            if fallbacks:
+                rates = ", ".join(f"{g} (${float(provider.info.gpu_tiers[g].get('cost_per_hour', 0.0)):.2f}/h)" for g in fallbacks)
+                print(f"  If {provider.info.display_name} has no {gpu_tier}: {rates}  (--fallback-gpu none disables)")
+            config = dataclasses.replace(config, fallback_gpus=fallbacks)
         print()
-        prompt_for_confirmation(args.yes)
+        if not provider.info.confirm_in_run:
+            prompt_for_confirmation(args.yes)
         code = provider.run(config, keep_alive=args.keep_alive)
         if code != 0:
             sys.exit(code)
@@ -2087,6 +2202,7 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
             print(f"  ⚠ {note}")
     if cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE:
         os.environ["MODSERVE_IMAGE"] = image
+    return image
 
 
 _ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"
@@ -2122,6 +2238,7 @@ def _add_serve_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
+    parser.add_argument("--max-price", default="", help="Max hourly GPU price in USD (RunPod/Vast.ai; default by GPU VRAM)")
     parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
     parser.set_defaults(sift=True)
@@ -2170,8 +2287,8 @@ First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
     run_parser = sub.add_parser("run", help="Start an inference session")
     _add_serve_args(run_parser)
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
-    run_parser.add_argument("--capacity-wait", default="3m", help="Colab: keep retrying when Google has no GPU (default: 3m, 0s disables)")
-    run_parser.add_argument("--fallback-gpu", default="", help="Colab: GPUs to try when the requested one is unavailable, e.g. L4,T4 (default: auto = every other GPU the model fits; none disables)")
+    run_parser.add_argument("--capacity-wait", default="3m", help="Colab/Vast.ai/RunPod: keep retrying/searching when no GPU or offer is available (default: 3m, 0s disables)")
+    run_parser.add_argument("--fallback-gpu", default="", help="Colab/RunPod: GPUs to try when the requested one is unavailable, e.g. L4,T4 (default: auto = every other GPU the model fits; none disables)")
     run_parser.add_argument("--ignore-sleep", action="store_true", help="Ignore system sleep/idle — keep session alive")
     run_parser.set_defaults(func=cmd_run)
 
@@ -2574,6 +2691,7 @@ def cmd_up(args: argparse.Namespace) -> None:
             spec_draft_n_max=7,
             yes=bool(getattr(args, "yes", False)),  # `up` reads a project file: the plan and cost are confirmed unless --yes
             force=False,
+            max_price="",
             capacity_wait="3m",
             fallback_gpu="",
             ignore_sleep=False,

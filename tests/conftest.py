@@ -1,9 +1,12 @@
+import io
 import json
 import os
 import shutil
 import sys
 import types
+import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -12,6 +15,70 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+class FakeResponse:
+    """Minimal urlopen response carrying a JSON body (provider API tests never hit the network)."""
+
+    def __init__(self, body=None, status: int = 200):
+        self.status = status
+        self._body = b"" if body is None else json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class FakeTextResponse(FakeResponse):
+    def __init__(self, text: str, status: int = 200):
+        self.status = status
+        self._body = text.encode()
+
+
+class FakeTransport:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
+
+    def __call__(self, request, timeout=0):
+        del timeout
+        url = request.full_url
+        method = request.get_method()
+        headers = {k.lower(): v for k, v in request.header_items()}
+        self.calls.append((method, url, headers))
+        route = next((fn for (m, part), fn in self.routes.items() if m == method and part in url), None)
+        if route is None:
+            raise AssertionError(f"unexpected HTTP call: {method} {url}")
+        result = route(request)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def make_http_error(request, code: int, error: str, msg: str):
+    body = json.dumps({"success": False, "error": error, "msg": msg}).encode()
+    return urllib.error.HTTPError(request.full_url, code, "err", {}, io.BytesIO(body))
+
+
+def make_session_config(**overrides):
+    """Shared SessionConfig-shaped test input for provider.run/CLI tests."""
+    data = dict(
+        sid="s1", model_id="org/model", gguf_filename="model-Q4_K_M.gguf",
+        hf_token="", api_key="endpoint-secret", timeout_secs=0, gpu_tier="RTX 4090",
+        suffix="", gguf_model="org/model",
+        port=8080, ctx_size=8192, ctk="q8_0", ctv="q8_0", batch_size=8192,
+        ubatch_size=2048, dflash_model="", spec_type="ngram-mod", spec_draft_n_max=7,
+        extra_args="", fallback_gpus=(), capacity_wait=0,
+        image="ghcr.io/ggml-org/llama.cpp:server-cuda",
+        gpu_filter="", required_vram_gb=20.0, file_size_gb=20.0, max_price="", yes=True,
+    )
+    data.update(overrides)
+    return SimpleNamespace(**data)
 
 
 class _FakeImage:
@@ -176,11 +243,18 @@ def _no_image_pin(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolated_local_sessions(monkeypatch, tmp_path_factory):
-    """Colab/Kaggle session records must never touch (or read) the developer's real config directory."""
-    tmp = tmp_path_factory.mktemp("local-sessions")
+def _isolated_modserve_paths(monkeypatch, tmp_path_factory):
+    """Config, provider keys and session records must never touch the developer's real config directory."""
+    tmp = tmp_path_factory.mktemp("modserve-state")
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp / "config.json"))
     monkeypatch.setenv("MODSERVE_LOCAL_SESSIONS_PATH", str(tmp / "local-sessions.json"))
     monkeypatch.setenv("MODSERVE_COLAB_SESSIONS_PATH", str(tmp / "colab-sessions.json"))
+    for name in (
+        "VAST_API_KEY", "RUNPOD_API_KEY", "MODSERVE_IMAGE", "MODSERVE_PROVIDER",
+        "MODSERVE_API_KEY", "MODSERVE_BASE_URL", "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD",
+        "MODSERVE_ENGINE_HEALTH", "MODSERVE_GPU_FALLBACK",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

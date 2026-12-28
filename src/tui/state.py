@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -81,6 +80,7 @@ class ProviderStatus:
     authenticated: bool
     config_path: str
     install_hint: str
+    needs_cli: bool = True
 
     @property
     def ready(self) -> bool:
@@ -93,25 +93,17 @@ class ProviderStatus:
 
 def get_provider_status(provider_name: str) -> ProviderStatus:
     provider = PROVIDERS[provider_name]
-    cli_found = provider.info.find_cli() is not None
-    authenticated = False
-    if cli_found:
-        if provider_name == "modal":
-            from src.providers.modal import has_modal_credentials
-
-            authenticated = has_modal_credentials()
-        elif provider_name == "kaggle":
-            authenticated = provider._has_credentials()
-        else:
-            # google-colab-cli manages OAuth2/ADC on first call
-            authenticated = True
+    info = provider.info
+    cli_found = True if not info.requires_cli else info.find_cli() is not None
+    authenticated = bool(cli_found and provider.is_authenticated())
     return ProviderStatus(
         name=provider_name,
-        display_name=provider.info.display_name,
+        display_name=info.display_name,
         cli_found=cli_found,
         authenticated=authenticated,
         config_path=str(get_provider_config_path(provider_name)),
-        install_hint=provider.info.install_hint,
+        install_hint=info.install_hint,
+        needs_cli=info.requires_cli,
     )
 
 
@@ -769,7 +761,7 @@ def preset_image(preset: dict[str, Any], engine_name: str = "llamacpp", provider
     """Docker image the run uses; "" for notebook runners (Colab/Kaggle build their own llama.cpp: standard KV types)."""
     from src.providers import DEFAULT_DOCKER_IMAGE, UPSTREAM_CUDA_IMAGE, resolve_docker_image
 
-    if provider_name and provider_name in PROVIDERS and PROVIDERS[provider_name].info.external_runner:
+    if provider_name and provider_name in PROVIDERS and not PROVIDERS[provider_name].info.uses_docker_image:
         return ""
     if preset.get("image"):
         return str(preset["image"])  # picked on the Confirm screen
@@ -1043,6 +1035,8 @@ def cost_benefit(provider_name: str, machine: str, params_b: float | None, ctx_s
     fitting = comfortable or [tier_cost(t) for _, t in fitting_tiers(tiers, need)]
     cheapest = min(fitting) if fitting else 0.0
     cost = tier_cost(tier)
+    if cost == float("inf") or cheapest == float("inf"):
+        return "unknown", "[dim]? price     [/]"
     ratio = 1.0 if cost <= cheapest else (cost / cheapest if cheapest > 0 else float("inf"))
     if ratio <= 1.05:
         return "best", "[#3fa36a]★ best       [/]"
@@ -1052,24 +1046,26 @@ def cost_benefit(provider_name: str, machine: str, params_b: float | None, ctx_s
     return "pricey", f"[#d4a72c]▲ pricey {suffix:<4s}[/]"
 
 
-def estimate_preset_cost(provider_name: str, gpu_tier: str, timeout_label: str = DEFAULT_PRESET_TIMEOUT) -> str:
-    info = PROVIDERS[provider_name].info
-    tier = info.gpu_tiers.get(gpu_tier, {})
-    try:
-        hours = parse_duration(timeout_label) / 3600.0
-    except ValueError:
-        hours = parse_duration(DEFAULT_PRESET_TIMEOUT) / 3600.0
+def estimate_preset_cost(
+    provider_name: str,
+    gpu_tier: str,
+    timeout_label: str = DEFAULT_PRESET_TIMEOUT,
+    *,
+    model_size_gb: float | None = None,
+    disk_gb: int | None = None,
+) -> str:
+    """Cost string from the provider's cost-estimate interface (no provider branches or formulas here)."""
+    from src.providers import format_cost_estimate, provider_cost_estimate
 
-    if info.cost_unit == "cu":
-        rate = float(tier.get("cu_per_hour", 0.0))
-        return f"~{rate:.1f} CU/h (~{rate * hours:.1f} CU est.)"
-    if info.cost_unit == "free":
-        # shows the consumption too: free, but it spends the weekly quota
-        left = getattr(PROVIDERS[provider_name], "cached_quota", lambda: None)()
-        suffix = f" of {left['remaining']:.1f}h GPU left" if left else " of weekly quota"
-        return f"free · up to {hours:g}h{suffix}"
-    rate = float(tier.get("cost_per_hour", 0.0))
-    return f"${rate:.2f}/h (${rate * hours:.2f} max)"
+    try:
+        timeout_secs = parse_duration(timeout_label)
+    except ValueError:
+        timeout_secs = parse_duration(DEFAULT_PRESET_TIMEOUT)
+    estimate = provider_cost_estimate(
+        PROVIDERS[provider_name], gpu_tier, timeout_secs,
+        disk_gb=disk_gb, model_size_gb=model_size_gb,
+    )
+    return format_cost_estimate(estimate)
 
 
 def parse_slash_command(raw: str) -> tuple[str, str]:
@@ -1130,8 +1126,8 @@ def build_run_argv(
         cmd += ["--kv-profile", kv_profile]  # the CLI resolves it against the image it ends up using
     if force:  # the user confirmed twice despite a red "does not fit": the CLI must not refuse it again
         cmd += ["--force"]
-    external = provider_name in PROVIDERS and PROVIDERS[provider_name].info.external_runner
-    if image and not external and not dflash_file:
+    notebook = provider_name in PROVIDERS and not PROVIDERS[provider_name].info.uses_docker_image
+    if image and not notebook and not dflash_file:
         cmd += ["--image", image]
     if dflash_file:
         # DFlash-2 needs mainline llama.cpp and is text-only; the options come from the shared core.
@@ -1146,7 +1142,7 @@ def build_run_argv(
             "--spec-draft-n-max", str(opts["spec_draft_n_max"]),
             f"--extra-args={extra}",  # one token: the value itself starts with "--"
         ]
-        if not external:
+        if not notebook:
             cmd += ["--image", image or UPSTREAM_CUDA_IMAGE]  # notebook runners build llama.cpp themselves: no Docker image
     return cmd
 
@@ -1434,44 +1430,15 @@ def parse_colab_balance(output: str) -> str:
     return _format_cu(preflight.parse_colab_balance(output))
 
 
-def _fetch_modal_spend() -> str:
-    """Month-to-date spend via Modal's official billing API (uses the CLI's own token)."""
-    try:
-        from modal.billing import workspace_billing_report
-
-        now = datetime.now(timezone.utc)
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        items = workspace_billing_report(start=start, end=now, resolution="d")
-        return f"${sum(float(i['cost']) for i in items):.2f} this month"
-    except Exception:
-        return ""
-
-
 def fetch_provider_balance(name: str) -> dict[str, str]:
-    """Best-effort money info for a provider: {'spent': ..., 'balance': ...}.
-
-    A key is present only when the provider lets us query it (otherwise hidden):
-    Modal -> spent only (no wallet API); Colab -> balance only (no spend history).
-    """
-    if name == "modal":
-        spent = _fetch_modal_spend()
-        return {"spent": spent} if spent else {}
-    if name == "colab":
-        bal = _format_cu(preflight.colab_balance())
-        return {"balance": bal} if bal else {}
-    if name == "kaggle":
-        from src.providers.kaggle import reset_in
-
-        quota = PROVIDERS["kaggle"].quota()
-        if not quota:
-            return {"balance": "~30h GPU/wk"}
-        # same shape as the other providers: amber "spent", green "balance"
-        resets = reset_in(quota["refresh_at"])
-        return {
-            "spent": f"{quota['used']:.1f}h this week",
-            "balance": f"{quota['remaining']:.1f}h GPU" + (f" · resets in {resets}" if resets else ""),
-        }
-    return {}
+    """Best-effort money info for a provider: {'spent': ..., 'balance': ...} (provider method)."""
+    provider = PROVIDERS.get(name)
+    if provider is None or not hasattr(provider, "balance"):
+        return {}
+    try:
+        return provider.balance() or {}
+    except Exception:
+        return {}
 
 
 API_ONLY_AGENT = "api_only"

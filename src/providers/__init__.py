@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -235,13 +236,257 @@ class MachineSpec:
 MACHINE_SPECS: dict[str, MachineSpec] = {
     "CPU": MachineSpec(64, 0),
     "T4": MachineSpec(16, 1, 320, 65, "Turing sm75"),
+    "RTX 4060 Ti": MachineSpec(16, 1, 288),
     "L4": MachineSpec(24, 2, 300, 121, "Ada sm89"),
     "G4": MachineSpec(24, 2),  # Colab G4: VRAM kept from earlier config; other specs unverified
     "A10G": MachineSpec(24, 3, 600, 125, "Ampere sm86"),
+    "RTX 3090": MachineSpec(24, 3, 936),
+    "A30": MachineSpec(24, 3, 933),
     "A100": MachineSpec(40, 4, 1555, 312, "Ampere sm80"),
+    "RTX 4090": MachineSpec(24, 4, 1008),
+    "RTX A6000": MachineSpec(48, 4, 768),
+    "A40": MachineSpec(48, 4, 696),
     "A100-80GB": MachineSpec(80, 5, 2039, 312, "Ampere sm80"),
+    "RTX 5090": MachineSpec(32, 5, 1792),
+    "L40S": MachineSpec(48, 5, 864),
     "H100": MachineSpec(80, 6, 3350, 989, "Hopper sm90"),
 }
+
+
+# Common LLM GPUs offered by pay-per-hour marketplaces (RunPod/Vast.ai); names match MACHINE_SPECS.
+LLM_GPU_TIERS: tuple[str, ...] = (
+    "RTX 4060 Ti", "RTX 3090", "RTX 4090", "A30", "RTX 5090",
+    "A100", "RTX A6000", "A40", "L40S", "A100-80GB", "H100",
+)
+LLM_GPU_ALIASES: dict[str, str] = {
+    "A100 40GB": "A100",
+    "A10040": "A100",
+    "A100 80GB": "A100-80GB",
+    "A10080": "A100-80GB",
+    "H100 80GB": "H100",
+    "H10080": "H100",
+    "RTX 4060 Ti 16GB": "RTX 4060 Ti",
+    "RTX 5090 32GB": "RTX 5090",
+    "RTX 4090 24GB": "RTX 4090",
+    "RTX 3090 24GB": "RTX 3090",
+    "A6000": "RTX A6000",
+}
+
+
+def normalize_llm_gpu(gpu_tier: str, provider_display: str = "this provider") -> str:
+    """Canonical MACHINE_SPECS tier name from a user-provided alias; "" for empty input."""
+    raw = (gpu_tier or "").strip()
+    if not raw:
+        return ""
+    names = {name.upper(): name for name in LLM_GPU_TIERS}
+    names.update({alias.upper(): target for alias, target in LLM_GPU_ALIASES.items()})
+    if raw.upper() in names:
+        return names[raw.upper()]
+    valid = ", ".join(LLM_GPU_TIERS)
+    raise ValueError(f"GPU {gpu_tier!r} is not supported on {provider_display}. Options: {valid}")
+
+
+def default_max_price(vram_gb: float) -> float:
+    """Default hourly price ceiling by GPU VRAM: <=24 $0.60, 32-48 $1.20, 80 $3.00."""
+    if vram_gb <= 24:
+        return 0.60
+    if vram_gb <= 48:
+        return 1.20
+    return 3.00
+
+
+def configured_max_price(provider_name: str, override: str = "") -> float | None:
+    """Explicit max hourly price from CLI override, provider config or global config; None = default."""
+    raw = str(override or "").strip()
+    if not raw and provider_name:
+        raw = str(load_provider_config(provider_name).get("max_price") or "").strip()
+    if not raw:
+        raw = str(load_config().get("max_price") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw.lstrip("$"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid max price: {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid max price: {raw!r} (must be a finite number)")
+    if value <= 0:
+        raise ValueError(f"Invalid max price: {raw!r} (must be positive)")
+    return value
+
+
+def _known_price(value: Any) -> float | None:
+    """Finite hourly price (None when missing/invalid; nan/inf must never satisfy a ceiling)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def max_price_limit(vram_gb: float, provider_name: str = "", override: str = "") -> float:
+    value = configured_max_price(provider_name, override)
+    return default_max_price(vram_gb) if value is None else value
+
+
+def selection_tiers_for(
+    tiers: dict[str, dict[str, Any]],
+    provider_name: str,
+    max_price: str = "",
+    *,
+    only_available: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Tiers whose hourly price fits the max-price ceiling (and availability)."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, tier in tiers.items():
+        cost = _known_price(tier.get("cost_per_hour"))
+        if cost is None:  # unknown price must never pass the ceiling
+            continue
+        limit = max_price_limit(float(tier.get("vram", 0)), provider_name, max_price)
+        if cost > limit + 1e-9:
+            continue
+        if only_available and tier.get("available") is False:
+            continue
+        out[name] = tier
+    return out
+
+
+def price_problem_for(
+    gpu_tier: str,
+    tiers: dict[str, dict[str, Any]],
+    provider_name: str,
+    max_price: str = "",
+) -> str:
+    if gpu_tier not in tiers:
+        return f"GPU {gpu_tier} is not offered right now."
+    tier = tiers[gpu_tier]
+    cost = _known_price(tier.get("cost_per_hour"))
+    if cost is None:
+        return f"{gpu_tier} price is unknown; cannot verify it against the max hourly price."
+    limit = max_price_limit(float(tier.get("vram", 0)), provider_name, max_price)
+    if cost > limit + 1e-9:
+        return (
+            f"{gpu_tier} costs ${cost:.2f}/h, above the max hourly price ${limit:.2f} "
+            "(raise --max-price or set `max_price` in the provider config)."
+        )
+    return ""
+
+
+def min_cuda_for_image(image: str) -> str:
+    """CUDA runtime the Docker image needs; upstream server-cuda needs 12.1, newer TurboQuant 12.8."""
+    return "12.8" if image == TURBO_CUDA_NEWER_IMAGE else "12.1"
+
+
+def external_engine_serve_cmd(
+    engine: Any,
+    model: str,
+    endpoint_key: str,
+    *,
+    provider_display: str,
+    **options: Any,
+) -> list[str]:
+    """Build `serve_cmd` for a public-proxy provider: custom engines must pass the endpoint key in argv."""
+    api_key_arg = endpoint_key if engine.name == "custom" else ""
+    cmd = engine.serve_cmd(model, api_key_arg, **options)
+    if engine.name == "custom":
+        if not endpoint_key:
+            raise ValueError(
+                f"Custom engine on {provider_display} needs an endpoint API key (--api-key or MODSERVE_API_KEY)."
+            )
+        template = str(getattr(engine, "cmd", "") or "")
+        if "{api_key}" not in template or not any(endpoint_key in part for part in cmd):
+            raise ValueError(
+                f"Custom engine command must include {{api_key}} so {provider_display}'s public proxy is authenticated."
+            )
+    return cmd
+
+
+@dataclass(frozen=True)
+class CostEstimate:
+    """Cost breakdown rendered by the TUI/CLI; None means that part is unknown (never zero)."""
+
+    gpu_per_hour: float | None = None
+    storage_per_hour: float | None = None
+    transfer_one_off: float | None = None
+    total_session: float | None = None
+    hourly_total: float | None = None  # GPU + storage per hour when known (None for legacy hourly-rate providers)
+    unit: str = "usd"  # "usd", "cu" or "free"
+    duration_hours: float | None = None
+    note: str = ""
+    excludes_upload: bool = False  # total_session omits upload bandwidth (amount/cost unknown)
+
+
+def default_cost_estimate(provider: Any, gpu_tier: str, timeout_secs: int) -> CostEstimate:
+    """Generic estimate from `info.gpu_tiers` (Modal/Colab/Kaggle/old providers); keeps hourly-rate display."""
+    info = provider.info
+    tier = info.gpu_tiers.get(gpu_tier, {})
+    hours = max(0, int(timeout_secs)) / 3600.0
+    if info.cost_unit == "cu":
+        rate = _known_price(tier.get("cu_per_hour"))
+        return CostEstimate(
+            gpu_per_hour=rate, total_session=(rate * hours if rate is not None else None),
+            hourly_total=rate, unit="cu", duration_hours=hours,
+        )
+    if info.cost_unit == "free":
+        quota = getattr(provider, "cached_quota", None)
+        left = quota() if callable(quota) else None
+        suffix = f" of {left['remaining']:.1f}h GPU left" if left else " of weekly quota"
+        return CostEstimate(unit="free", duration_hours=hours, note=suffix)
+    rate = _known_price(tier.get("cost_per_hour"))
+    if info.external_runner:
+        # Marketplace providers bill storage/bandwidth too; without provider.estimate_cost the total is unknown,
+        # not GPU-only (the provider must implement estimate_cost to supply storage/transfer). Modal has no
+        # separate storage charge and keeps its hourly-rate total.
+        return CostEstimate(gpu_per_hour=rate, unit="usd", duration_hours=hours)
+    return CostEstimate(
+        gpu_per_hour=rate, total_session=(rate * hours if rate is not None else None),
+        unit="usd", duration_hours=hours,
+    )
+
+
+def provider_cost_estimate(
+    provider: Any,
+    gpu_tier: str,
+    timeout_secs: int,
+    *,
+    disk_gb: int | None = None,
+    model_size_gb: float | None = None,
+) -> CostEstimate:
+    """One cost-estimate interface: provider.estimate_cost(...) when it exists, else the generic estimate."""
+    method = getattr(provider, "estimate_cost", None)
+    if callable(method):
+        return method(gpu_tier, timeout_secs, disk_gb=disk_gb, model_size_gb=model_size_gb)
+    return default_cost_estimate(provider, gpu_tier, timeout_secs)
+
+
+def format_cost_estimate(est: CostEstimate) -> str:
+    """Render a CostEstimate; unknown parts say so instead of showing $0."""
+    if est.unit == "cu":
+        if est.gpu_per_hour is None or est.total_session is None:
+            return "cost unknown"
+        return f"~{est.gpu_per_hour:.1f} CU/h (~{est.total_session:.1f} CU est.)"
+    if est.unit == "free":
+        return f"free · up to {(est.duration_hours or 0.0):g}h{est.note}"
+    parts: list[str] = []
+    if est.gpu_per_hour is not None and est.storage_per_hour is not None:
+        parts.append(f"${est.gpu_per_hour:.2f}/h GPU + ${est.storage_per_hour:.2f}/h storage")
+    elif est.hourly_total is not None:
+        parts.append(f"${est.hourly_total:.2f}/h")
+    elif est.gpu_per_hour is not None:
+        parts.append(f"${est.gpu_per_hour:.2f}/h")
+    else:
+        parts.append("price unknown")
+    if est.transfer_one_off is not None and est.transfer_one_off > 0:
+        parts.append(f"+${est.transfer_one_off:.2f} transfer")
+    if est.total_session is not None:
+        parts.append(f"(${est.total_session:.2f} max)")
+        if est.excludes_upload:
+            parts.append("excluding upload bandwidth")
+    else:
+        parts.append("(total unknown)")
+    return " ".join(parts)
 
 
 def machine_tier(
@@ -300,13 +545,20 @@ class ProviderInfo:
     supports_persistent_volumes: bool
     gpu_tiers: dict[str, dict[str, Any]]
     cost_unit: str  # "usd", "cu", or "free"
-    external_runner: bool = False  # runs via a notebook/CLI session instead of Modal deploy
+    external_runner: bool = False  # runs via a provider-managed session instead of Modal deploy
     enforces_timeout: bool = True  # the session really ends at --timeout
     max_timeout_secs: int = 24 * 3600
     login_cmd: tuple[str, ...] = ()  # argv the TUI runs to start authentication
     cli_bin: str = ""  # executable name; defaults to `name`
     pip_package: str = ""  # package that provides the CLI/SDK (for guided install)
     version_args: tuple[str, ...] = ("--version",)  # makes the CLI print its own version
+    uses_docker_image: bool = True  # False = notebook runner compiles llama.cpp on the VM (Colab/Kaggle)
+    requires_cli: bool = True  # False = API-only provider (no CLI binary to find)
+    cheapest_gpu: bool = False  # automatic GPU choice sorts fitting tiers by price first
+    supports_gpu_fallback: bool = False  # try other fitting tiers when the provider has no capacity
+    requires_endpoint_api_key: bool = False  # proxy is public: `run` needs a non-empty endpoint key
+    account_key_in_config: bool = False  # provider config `api_key` is the provider's own API key
+    confirm_in_run: bool = False  # the provider asks its own confirmation after picking an offer
 
     @property
     def cli_name(self) -> str:
@@ -339,11 +591,13 @@ class Provider(Protocol):
 
     def check_available(self) -> bool: ...
     def ensure_auth(self) -> bool: ...
+    def is_authenticated(self) -> bool: ...
     def auth(self) -> None: ...
     def ps(self) -> None: ...
     def cancel(self, sid: str) -> None: ...
     def open(self, sid: str) -> None: ...
     def usage(self) -> None: ...
+    def balance(self) -> dict[str, str]: ...
 
 
 def get_config_path() -> pathlib.Path:
@@ -566,11 +820,15 @@ def list_providers() -> list[Provider]:
 from .colab import ColabProvider  # noqa: E402
 from .kaggle import KaggleProvider  # noqa: E402
 from .modal import ModalProvider  # noqa: E402
+from .runpod import RunPodProvider  # noqa: E402
+from .vast import VastProvider  # noqa: E402
 
 PROVIDERS: dict[str, Provider] = {
     "modal": ModalProvider(),
     "colab": ColabProvider(),
     "kaggle": KaggleProvider(),
+    "runpod": RunPodProvider(),
+    "vast": VastProvider(),
 }
 
 def gpu_fallback_choices(provider_name: str = "colab") -> tuple[str, ...]:
@@ -613,18 +871,29 @@ def parse_gpu_fallback(raw: str, provider_name: str = "colab") -> tuple[str, tup
     return "custom", tuple(gpus), tuple(invalid)
 
 
+def configured_gpu_fallback(provider_name: str = "colab") -> str:
+    """Saved `gpu_fallback` for one provider; legacy global `gpu_fallback` is Colab's."""
+    raw = load_provider_config(provider_name).get("gpu_fallback")
+    if raw in (None, ""):
+        cfg = load_config()
+        raw = cfg.get(f"gpu_fallback_{provider_name}")
+        if raw in (None, "") and provider_name == "colab":
+            raw = cfg.get("gpu_fallback")
+    return str(raw or "").strip()
+
+
 def resolve_gpu_fallback_setting(
     cli_value: str = "",
     provider_name: str = "colab",
 ) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
-    """Resolve fallback precedence (--fallback-gpu > MODSERVE_GPU_FALLBACK > config.json > 'auto').
+    """Resolve fallback precedence (--fallback-gpu > MODSERVE_GPU_FALLBACK > saved > 'auto').
 
     Returns (source, mode, ordered_gpus, invalid_tokens) with source in ('cli', 'env', 'config', 'default').
     """
     sources = (
         ("cli", lambda: cli_value or ""),
         ("env", lambda: os.environ.get(GPU_FALLBACK_ENV_VAR, "")),
-        ("config", lambda: str(load_config().get("gpu_fallback") or "")),
+        ("config", lambda: configured_gpu_fallback(provider_name)),
     )
     for source, read in sources:
         if raw := read().strip():
@@ -667,10 +936,24 @@ def fallback_gpu_candidates(
 __all__ = [
     "DEFAULT_CONFIG_PATH",
     "GPU_FALLBACK_ENV_VAR",
+    "LLM_GPU_TIERS",
     "PROVIDER_ENV_VAR",
     "PROVIDERS",
+    "CostEstimate",
     "Provider",
     "ProviderInfo",
+    "configured_gpu_fallback",
+    "configured_max_price",
+    "default_cost_estimate",
+    "default_max_price",
+    "external_engine_serve_cmd",
+    "format_cost_estimate",
+    "max_price_limit",
+    "min_cuda_for_image",
+    "normalize_llm_gpu",
+    "price_problem_for",
+    "provider_cost_estimate",
+    "selection_tiers_for",
     "fallback_gpu_candidates",
     "format_gpu_fallback",
     "get_config_dir",

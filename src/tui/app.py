@@ -39,6 +39,7 @@ from src.providers import (
     GPU_FALLBACK_ENV_VAR,
     PROVIDERS,
     coerce_cache_type,
+    configured_gpu_fallback,
     engine_for_image,
     fallback_gpu_candidates,
     format_gpu_fallback,
@@ -46,7 +47,6 @@ from src.providers import (
     get_docker_image,
     get_extra_args,
     gpu_fallback_choices,
-    load_config,
     parse_ctx_size,
     parse_gpu_fallback,
     resolve_docker_image,
@@ -54,7 +54,7 @@ from src.providers import (
 )
 from src.providers.updates import CliUpdate, check_cli_updates
 from src.providers import KV_PROFILE_ORDER, KV_PROFILES, UPSTREAM_CUDA_IMAGE, kv_cache_types_for_image, profile_cache
-from src.sizing import USABLE_VRAM_FRACTION, tier_cost, vram_load
+from src.sizing import USABLE_VRAM_FRACTION, tier_cost, tier_price, vram_load
 
 from .state import (
     AGE_STEPS,
@@ -86,6 +86,7 @@ from .state import (
     step_ctx,
     step_timeout,
     update_preset_hints,
+    weights_gb,
     fetch_repo_hints,
     effective_machine,
     file_options,
@@ -138,7 +139,8 @@ from .state import (
 )
 
 _URL_RE = re.compile(
-    r"https://(?:[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(?:-dev)?\.(?:[A-Za-z-]+\.)?modal\.(?:direct|run)|[A-Za-z0-9-]+\.trycloudflare\.com)"
+    r"https://(?:[A-Za-z0-9-]+--llm-[A-Za-z0-9_-]+(?:-dev)?\.(?:[A-Za-z-]+\.)?modal\.(?:direct|run)"
+    r"|[A-Za-z0-9-]+\.trycloudflare\.com|[A-Za-z0-9-]+-\d+\.proxy\.runpod\.net)"
 )
 
 
@@ -254,9 +256,19 @@ class SettingsScreen(Screen[None]):
         self._engine = get_active_engine()
         self._image = get_docker_image()
         self._image_choice = self._choice_for(self._image)
-        saved_fb = str(load_config().get("gpu_fallback") or "")
-        self._colab_fb_mode, saved_fb_gpus, self._colab_fb_invalid = parse_gpu_fallback(saved_fb, "colab")
-        self._colab_fallback_order: list[str] = list(saved_fb_gpus)
+        self._fallback_providers = [name for name in PROVIDERS if PROVIDERS[name].info.supports_gpu_fallback]
+        self._fallback_modes: dict[str, str] = {}
+        self._fallback_orders: dict[str, list[str]] = {}
+        self._fallback_invalid: dict[str, tuple[str, ...]] = {}
+        for name in self._fallback_providers:
+            mode, saved_gpus, invalid = parse_gpu_fallback(configured_gpu_fallback(name), name)
+            self._fallback_modes[name] = mode
+            self._fallback_orders[name] = list(saved_gpus)
+            self._fallback_invalid[name] = invalid
+        # Backwards-compatible attributes for the Colab fallback widgets.
+        self._colab_fb_mode = self._fallback_modes.get("colab", "auto")
+        self._colab_fallback_order = list(self._fallback_orders.get("colab", []))
+        self._colab_fb_invalid = self._fallback_invalid.get("colab", ())
 
     @staticmethod
     def _choice_for(image: str) -> str:
@@ -273,22 +285,27 @@ class SettingsScreen(Screen[None]):
             badge = get_provider_status(name).badge.replace("[", r"\[")
             provider_sections.append(Static(f"[bold]{name.upper()}[/]  {badge}", classes="section-title"))
             provider_sections.extend(_gpu_timeout_fields(name, cfg))
-            if name == "colab":
+            if PROVIDERS[name].info.supports_gpu_fallback:
+                info = PROVIDERS[name].info
+                mode = self._fallback_modes[name]
+                order = self._fallback_orders[name]
                 env_fb = os.environ.get(GPU_FALLBACK_ENV_VAR, "").strip()
                 fb_notes: list[str] = []
                 if env_fb:
                     fb_notes.append(f"[#d4a72c]⚠ {GPU_FALLBACK_ENV_VAR}={rich_escape(env_fb)} overrides this saved setting[/]")
-                if self._colab_fb_invalid:
+                if self._fallback_invalid[name]:
                     fb_notes.append(
-                        f"[#d4a72c]⚠ Unknown GPU(s) in config ignored: {rich_escape(', '.join(self._colab_fb_invalid))}[/]"
+                        f"[#d4a72c]⚠ Unknown GPU(s) in config ignored: {rich_escape(', '.join(self._fallback_invalid[name]))}[/]"
                     )
-                tiers = PROVIDERS["colab"].info.gpu_tiers
-                choices = gpu_fallback_choices("colab")
+                tiers = info.gpu_tiers
+                choices = gpu_fallback_choices(name)
                 selections = [
                     Selection(
-                        f"{machine_label('colab', gpu)}  ({tiers[gpu].get('cu_per_hour', 0):g} CU/h)",
+                        f"{machine_label(name, gpu)}  ({tiers[gpu].get('cu_per_hour', 0):g} CU/h)"
+                        if info.cost_unit == "cu"
+                        else f"{machine_label(name, gpu)}  ({tier_price(tiers[gpu])})",
                         gpu,
-                        gpu in self._colab_fallback_order,
+                        gpu in order,
                     )
                     for gpu in choices
                 ]
@@ -304,16 +321,16 @@ class SettingsScreen(Screen[None]):
                             ("None (disable fallback)", "none"),
                             ("Custom (pick GPUs in order below)", "custom"),
                         ],
-                        value=self._colab_fb_mode,
+                        value=mode,
                         allow_blank=False,
-                        id="colab-fallback-mode",
+                        id=f"{name}-fallback-mode",
                     ),
                     Static(
                         "[dim]Space/Enter toggles; the order you select is the order tried.[/]",
-                        id="colab-fallback-hint",
+                        id=f"{name}-fallback-hint",
                     ),
-                    SelectionList(*selections, id="colab-fallback-select"),
-                    Static("", id="colab-fallback-order"),
+                    SelectionList(*selections, id=f"{name}-fallback-select"),
+                    Static("", id=f"{name}-fallback-order"),
                 ])
         yield _bar("[bold]Settings[/]")
         yield VerticalScroll(
@@ -376,43 +393,62 @@ class SettingsScreen(Screen[None]):
 
     def on_mount(self) -> None:
         self._sync_custom_fields(self._image_choice == _CUSTOM_IMAGE)
-        self._sync_colab_fallback_fields(self._colab_fb_mode == "custom")
-        self._update_colab_fallback_order_label()
+        for name in self._fallback_providers:
+            self._sync_fallback_fields(name, self._fallback_modes[name] == "custom")
+            self._update_fallback_order_label(name)
 
     def _sync_custom_fields(self, is_custom: bool) -> None:
         for widget_id in ("#docker-custom", "#engine-hint", "#engine-cmd", "#engine-health"):
             self.query_one(widget_id).display = is_custom
 
-    def _sync_colab_fallback_fields(self, is_custom: bool) -> None:
-        for widget_id in ("#colab-fallback-hint", "#colab-fallback-select", "#colab-fallback-order"):
+    def _sync_fallback_fields(self, name: str, is_custom: bool) -> None:
+        for suffix in ("hint", "select", "order"):
+            widget_id = f"#{name}-fallback-{suffix}"
             if self.query(widget_id):
                 self.query_one(widget_id).display = is_custom
 
-    def _update_colab_fallback_order_label(self) -> None:
-        if not self.query("#colab-fallback-order"):
+    def _update_fallback_order_label(self, name: str) -> None:
+        widget_id = f"#{name}-fallback-order"
+        if not self.query(widget_id):
             return
-        if self._colab_fallback_order:
-            labels = " → ".join(machine_label("colab", g) for g in self._colab_fallback_order)
+        order = self._fallback_orders.get(name, [])
+        if order:
+            labels = " → ".join(machine_label(name, g) for g in order)
             text = f"  [dim]Order:[/] {labels}"
         else:
             text = "  [#d4a72c]Order: none selected[/]"
-        self.query_one("#colab-fallback-order", Static).update(text)
+        self.query_one(widget_id, Static).update(text)
+
+    def _sync_fallback_alias(self, name: str) -> None:
+        if name == "colab":
+            self._colab_fb_mode = self._fallback_modes["colab"]
+            self._colab_fallback_order = self._fallback_orders["colab"]
+            self._colab_fb_invalid = self._fallback_invalid["colab"]
 
     def on_selection_list_selected_changed(self, event: SelectionList.SelectedChanged) -> None:
-        if event.selection_list.id != "colab-fallback-select":
+        widget_id = event.selection_list.id or ""
+        if not widget_id.endswith("-fallback-select"):
+            return
+        name = widget_id.removesuffix("-fallback-select")
+        if name not in self._fallback_orders:
             return
         current = set(event.selection_list.selected)
-        order = [g for g in self._colab_fallback_order if g in current]
+        order = [g for g in self._fallback_orders[name] if g in current]
         for g in event.selection_list.selected:
             if g not in order:
                 order.append(g)
-        self._colab_fallback_order = order
-        self._update_colab_fallback_order_label()
+        self._fallback_orders[name] = order
+        self._sync_fallback_alias(name)
+        self._update_fallback_order_label(name)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "colab-fallback-mode":
-            self._colab_fb_mode = str(event.value)
-            self._sync_colab_fallback_fields(self._colab_fb_mode == "custom")
+        widget_id = event.select.id or ""
+        if widget_id.endswith("-fallback-mode"):
+            name = widget_id.removesuffix("-fallback-mode")
+            if name in self._fallback_modes:
+                self._fallback_modes[name] = str(event.value)
+                self._sync_fallback_alias(name)
+                self._sync_fallback_fields(name, self._fallback_modes[name] == "custom")
             return
         if event.select.id != "docker-select":
             return
@@ -477,19 +513,27 @@ class SettingsScreen(Screen[None]):
         if engine_cmd and "{model}" not in engine_cmd:
             self.notify("Custom start command must contain {model} (and listen on {port}).", severity="error")
             return
-        fb_mode = str(self.query_one("#colab-fallback-mode", Select).value) if self.query("#colab-fallback-mode") else "auto"
-        gpu_fallback: str | None = None
-        if fb_mode == "custom":
-            _m, valid_gpus, invalid_gpus = parse_gpu_fallback(format_gpu_fallback("custom", self._colab_fallback_order), "colab")
-            if invalid_gpus:
-                self.notify(f"Unknown Colab fallback GPU(s): {', '.join(invalid_gpus)}.", severity="error")
-                return
-            if not valid_gpus:
-                self.notify("Select at least one GPU for custom Colab fallback, or choose None.", severity="error")
-                return
-            gpu_fallback = format_gpu_fallback("custom", valid_gpus)
-        elif fb_mode in ("auto", "none"):
-            gpu_fallback = fb_mode
+        fallback_values: dict[str, str] = {}
+        for name in self._fallback_providers:
+            mode_widget = f"#{name}-fallback-mode"
+            fb_mode = (
+                str(self.query_one(mode_widget, Select).value)
+                if self.query(mode_widget)
+                else self._fallback_modes.get(name, "auto")
+            )
+            if fb_mode == "custom":
+                order = self._fallback_orders.get(name, [])
+                _m, valid_gpus, invalid_gpus = parse_gpu_fallback(format_gpu_fallback("custom", order), name)
+                label = name.capitalize()
+                if invalid_gpus:
+                    self.notify(f"Unknown {label} fallback GPU(s): {', '.join(invalid_gpus)}.", severity="error")
+                    return
+                if not valid_gpus:
+                    self.notify(f"Select at least one GPU for custom {label} fallback, or choose None.", severity="error")
+                    return
+                fallback_values[name] = format_gpu_fallback("custom", valid_gpus)
+            elif fb_mode in ("auto", "none"):
+                fallback_values[name] = fb_mode
         save_global_settings(
             default_provider or self.active_provider,
             docker_image=image,
@@ -503,7 +547,7 @@ class SettingsScreen(Screen[None]):
             max_age_days=max_age,
             min_likes=min_likes,
             min_downloads=min_downloads,
-            gpu_fallback=gpu_fallback,
+            gpu_fallback=fallback_values.get("colab"),
         )
         prev_page = self.app._page_size  # type: ignore[attr-defined]
         prev_age = self.app._max_age_days  # type: ignore[attr-defined]
@@ -530,6 +574,8 @@ class SettingsScreen(Screen[None]):
                 "default_gpu": self.query_one(f"#{name}-gpu", Input).value.strip() or "T4",
                 "default_timeout": self.query_one(f"#{name}-timeout", Input).value.strip() or "4h",
             })
+            if name in fallback_values:
+                cfg["gpu_fallback"] = fallback_values[name]
             save_provider_config(name, cfg)
         self.app._set_active_provider(default_provider or self.active_provider)  # type: ignore[attr-defined]
         self.notify("Settings saved.")
@@ -736,7 +782,10 @@ class LoginScreen(Screen[None]):
     def on_mount(self) -> None:
         self._refresh_status()
         st = get_provider_status(self.provider_name)
-        if not st.cli_found:
+        if not st.needs_cli:
+            if not st.authenticated:
+                self.notify("API key required — press k to set it.", severity="warning")
+        elif not st.cli_found:
             self.notify(f"{self.provider_name} CLI not found — press i to install.", severity="warning")
         elif not st.ready:
             self.action_login()
@@ -745,6 +794,8 @@ class LoginScreen(Screen[None]):
         st = get_provider_status(self.provider_name)
         if st.ready:
             head = f"[#3fa36a]● connected[/]  via {self.provider_name} SDK login"
+        elif not st.needs_cli:
+            head = "[#d4a72c]○ API key required[/]  press [bold]k[/] to set it"
         elif not st.cli_found:
             head = f"[#d4574c]✗ CLI missing[/]  press [bold]i[/] to run: {st.install_hint}"
         else:
@@ -782,6 +833,9 @@ class LoginScreen(Screen[None]):
 
     def action_login(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
+            return
+        if not PROVIDERS[self.provider_name].info.requires_cli:
+            self.action_api_key()
             return
         if not get_provider_status(self.provider_name).cli_found:
             self.notify("CLI not installed — press i to install.", severity="error")
@@ -893,11 +947,17 @@ class ApiKeyScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         st = get_provider_status(self.provider_name)
         cfg = load_provider_config(self.provider_name)
+        account_key = PROVIDERS[self.provider_name].info.account_key_in_config
         hint = "" if st.ready else rf"\n  [#d4a72c]○ not ready:[/] {st.install_hint}\n"
         has_key = "[#3fa36a]key saved[/] — leave empty to keep, enter new to replace" if cfg.get("api_key") else "no key saved yet"
+        title = (
+            f"[bold]{self.provider_name} API key[/]  [dim](required for API calls; stored 0600 in local config)[/]"
+            if account_key
+            else f"[bold]Server API key for {self.provider_name}[/]  [dim](optional — protects your deployed endpoint, not your login)[/]"
+        )
         yield _bar(f"[bold]Connect[/]  [dim]›[/]  {self.provider_name}")
         yield Vertical(
-            Static(f"[bold]Server API key for {self.provider_name}[/]  [dim](optional — protects your deployed endpoint, not your login)[/]"),
+            Static(title),
             Static(f"  [dim]{has_key}[/]{hint}"),
             Input(placeholder="Bearer key", password=True, id="api-key"),
             Static("  [dim]Enter save · Esc back · stored in the local config file[/]"),
@@ -985,6 +1045,8 @@ class ConnectScreen(Screen[None]):
             bal = fmt_balance(self.app._balances.get(st.name, {}))  # type: ignore[attr-defined]
             if st.ready:
                 tail = "connected" + (f"  {bal}" if bal else "") + ("  [dim]· server key set[/]" if has_key else "")
+            elif not st.needs_cli:
+                tail = "API key required · press Enter"
             else:
                 tail = f"login required · {st.install_hint}" if not st.cli_found else "login required"
             update = self.app._cli_updates.get(st.name)  # type: ignore[attr-defined]
@@ -1005,7 +1067,12 @@ class ConnectScreen(Screen[None]):
         if event.option_id == _HF_OPTION_ID:
             self.app.push_screen(HfTokenScreen())
         elif event.option_id:
-            self.app.push_screen(LoginScreen(str(event.option_id)))
+            name = str(event.option_id)
+            provider = PROVIDERS.get(name)
+            if provider is not None and provider.info.account_key_in_config:
+                self.app.push_screen(ApiKeyScreen(name))
+            else:
+                self.app.push_screen(LoginScreen(name))
 
 
 _FIELD_NAMES = ("GPU", "KV", "CTX", "PROVIDER")  # the Confirm's controls
@@ -1476,7 +1543,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def _field_usable(self, name: str) -> bool:
         info = PROVIDERS[self.provider].info
-        return not ((name == "IMAGE" and info.external_runner) or (name == "AUTO-STOP" and not info.enforces_timeout))
+        return not ((name == "IMAGE" and not info.uses_docker_image) or (name == "AUTO-STOP" and not info.enforces_timeout))
 
     def _second_row_cell(self, name: str, value: str, width: int) -> str:
         if _CONFIRM_FIELDS[self._field] == name:
@@ -1504,7 +1571,7 @@ class ConfirmScreen(ModalScreen[bool]):
         self._change_image(1)
 
     def _change_image(self, step: int) -> None:
-        if PROVIDERS[self.provider].info.external_runner:
+        if not PROVIDERS[self.provider].info.uses_docker_image:
             self.notify("Colab and Kaggle do not use a Docker image.", severity="warning")
             return
         images = [image for _, image in self._image_options()]
@@ -1622,7 +1689,7 @@ class ConfirmScreen(ModalScreen[bool]):
         """(summary, image/warnings) for the preset's current machine; re-run when the GPU or context changes."""
         p = self.preset
         gpu, timeout = str(p.get("gpu", "T4")), str(p.get("timeout", "4h"))
-        cost = estimate_preset_cost(self.provider, gpu, timeout)
+        cost = estimate_preset_cost(self.provider, gpu, timeout, model_size_gb=weights_gb(p))
         engine = get_active_engine()
         image = self._image()
         ctx = effective_ctx(p)
@@ -1681,7 +1748,7 @@ class ConfirmScreen(ModalScreen[bool]):
             + f"  [dim]cost {cost} · {timeout}[/]"
             + self._colab_fallback_line(gpu, ctx)
         )
-        if PROVIDERS[self.provider].info.external_runner:
+        if not PROVIDERS[self.provider].info.uses_docker_image:
             runner = "llama.cpp (VM)" + (" mainline" if p.get("dflash_file") else "")
             self._image_text = f"\n  [dim]{engine.name} · {runner}[/]{warn}"
         else:
@@ -1689,10 +1756,11 @@ class ConfirmScreen(ModalScreen[bool]):
         return summary, self._image_text
 
     def _colab_fallback_line(self, gpu: str, ctx: int) -> str:
-        """Describe what Colab will actually try on no-capacity errors (reusing core fallback resolution)."""
-        if self.provider != "colab":
+        """Describe what the provider will actually try on no-capacity errors (reusing core fallback resolution)."""
+        provider = self.provider
+        if not PROVIDERS[provider].info.supports_gpu_fallback:
             return ""
-        source, mode, gpus, invalid = resolve_gpu_fallback_setting("", "colab")
+        source, mode, gpus, invalid = resolve_gpu_fallback_setting("", provider)
         notes = []
         if source == "env":
             env_val = rich_escape(os.environ.get(GPU_FALLBACK_ENV_VAR, ""))
@@ -1700,20 +1768,20 @@ class ConfirmScreen(ModalScreen[bool]):
         if invalid:
             notes.append(f"ignored: {rich_escape(', '.join(invalid))}")
         suffix = f" ({'; '.join(notes)})" if notes else ""
-        primary = machine_label("colab", gpu)
+        primary = machine_label(provider, gpu)
         if mode == "none":
             return f"\n  [dim]no capacity → fallback disabled (retries {primary} only){suffix}[/]"
         engine = get_active_engine()
-        tiers = PROVIDERS["colab"].info.gpu_tiers
+        tiers = PROVIDERS[provider].info.gpu_tiers
 
         def _fits(candidate: str) -> bool:
-            cand_need, _ = need_on(self.preset, "colab", candidate, ctx, engine.name, bool(engine.kv_cache_types))
+            cand_need, _ = need_on(self.preset, provider, candidate, ctx, engine.name, bool(engine.kv_cache_types))
             return cand_need is None or vram_load(cand_need, tiers[candidate]["vram"]) <= 1.0
 
-        candidates = fallback_gpu_candidates("colab", gpu, mode=mode, gpus=gpus, fits_fn=_fits)
+        candidates = fallback_gpu_candidates(provider, gpu, mode=mode, gpus=gpus, fits_fn=_fits)
         if not candidates:
             return f"\n  [dim]no capacity → no other fitting fallback GPU (retries {primary} only){suffix}[/]"
-        names = " → ".join(machine_label("colab", g) for g in candidates)
+        names = " → ".join(machine_label(provider, g) for g in candidates)
         return f"\n  [dim]no capacity → tries {names} (price may differ){suffix}[/]"
 
     def compose(self) -> ComposeResult:
@@ -1775,7 +1843,7 @@ class ConfirmScreen(ModalScreen[bool]):
         from src.compat import check_image_arch, new_arch_warning
         from src.providers import fork_for_arch
 
-        external = PROVIDERS[provider].info.external_runner
+        external = not PROVIDERS[provider].info.uses_docker_image
         image = UPSTREAM_CUDA_IMAGE if external else self._image()
         verdict = check_image_arch(image, str(self.preset.get("model_id", "")), get_hf_token() or None)
         # Colab/Kaggle compile the dedicated fork for some architectures (e.g. Dory 2.0): not "unsupported" there.
@@ -1958,6 +2026,7 @@ class SessionPane(Vertical):
 
     def on_mount(self) -> None:
         prov_cfg = load_provider_config(self.provider_name)
+        info = PROVIDERS[self.provider_name].info
         argv = build_run_argv(
             self.provider_name,
             str(self.preset.get("model_id", "")),
@@ -1980,7 +2049,9 @@ class SessionPane(Vertical):
         log = self.query_one(f"#log-{self.tab_id}", Log)
         log.write_line(f"$ {' '.join(redact_argv(argv))}")
         # An endpoint is public: always protect it. Use the saved key, else a fresh random one.
-        self.api_key = str(prov_cfg.get("api_key", "")) or secrets.token_urlsafe(24)
+        # Provider config `api_key` is the provider's own credential for API-only providers (RunPod): never reuse it.
+        saved_server_key = "" if info.account_key_in_config else str(prov_cfg.get("api_key", ""))
+        self.api_key = saved_server_key or secrets.token_urlsafe(24)
         env = {**os.environ, "MODSERVE_API_KEY": self.api_key, "PYTHONUNBUFFERED": "1",
                "MODSERVE_CANCEL_ON_EXIT": "1"}  # a tab owns its run: stopping it must release the GPU
         if get_hf_token():
@@ -1998,7 +2069,7 @@ class SessionPane(Vertical):
         file size), unless a KV profile is set (the CLI resolves that one against the image it ends up using)."""
         requested = str(self.preset.get("cache", DEFAULT_PRESET_CACHE))
         if requested not in ("auto", "") or self.preset.get("kv_profile") or not get_active_engine().kv_cache_types:
-            if requested not in ("auto", "") and PROVIDERS[self.provider_name].info.external_runner:
+            if requested not in ("auto", "") and not PROVIDERS[self.provider_name].info.uses_docker_image:
                 return coerce_cache_type(requested, "")  # what the Confirm screen announced, not a fork build
             return requested
         ctx = effective_ctx(self.preset)
@@ -2785,6 +2856,12 @@ class ModserveApp(App[None]):
             balances: dict[str, dict[str, str]] = {}
             for st in statuses:
                 if st.ready:
+                    refresh = getattr(PROVIDERS.get(st.name), "refresh_catalog", None)
+                    if callable(refresh):
+                        try:
+                            refresh()
+                        except Exception:
+                            pass
                     balances[st.name] = fetch_provider_balance(st.name)
             self._ui(self._apply_balances, balances)
 
@@ -2801,7 +2878,7 @@ class ModserveApp(App[None]):
         return repo_dims(preset) is not None
 
     def _external(self) -> bool:
-        return PROVIDERS[self.active_provider].info.external_runner
+        return not PROVIDERS[self.active_provider].info.uses_docker_image
 
     def _kv_types(self) -> bool:
         return bool(self._engine.kv_cache_types)
@@ -2894,7 +2971,7 @@ class ModserveApp(App[None]):
         mid = str(preset.get("model_id", ""))
         self._row_gpu[mid] = gpu
         timeout = str(preset.get("timeout", "4h"))
-        cost = estimate_preset_cost(self.active_provider, gpu, timeout)
+        cost = estimate_preset_cost(self.active_provider, gpu, timeout, model_size_gb=weights_gb(preset))
         fit_cache = cache if cache != "—" else DEFAULT_PRESET_CACHE
         _, life = fit_life(self.active_provider, gpu, preset.get("params_b"), ctx, fit_cache, need)
         image = ""
