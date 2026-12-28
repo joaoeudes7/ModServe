@@ -648,7 +648,8 @@ def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_
         'O=${MODSERVE_LOG:-/proc/1/fd/1}; ( : >> "$O" ) 2>/dev/null || O=/dev/stdout; '
         'L() { printf \'%s\\n\' "$*"; if [ "$O" != /dev/stdout ]; then printf \'%s\\n\' "$*" >> "$O" 2>/dev/null; fi; }; '
         'E() { { tail -n 100 "$S" 2>/dev/null; [ -f "$C" ] && tail -n 50 "$C"; } | awk \''
-        'BEGIN { for (n in ENVIRON) if (n ~ /(KEY|TOKEN|SECRET|PASSWORD)/ && length(ENVIRON[n]) >= 4) s[++c] = ENVIRON[n] } '
+        'BEGIN { for (n in ENVIRON) if (n ~ /(KEY|TOKEN|SECRET|PASSWORD)/ && length(ENVIRON[n]) >= 1) s[++c] = ENVIRON[n]; '
+        'for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (length(s[j]) > length(s[i])) { t = s[i]; s[i] = s[j]; s[j] = t } } '
         'function scrub(x, i, t, j) { for (j = 1; j <= c; j++) { t = s[j]; i = index(x, t); while (i) { x = substr(x, 1, i - 1) "***" substr(x, i + length(t)); i = index(x, t) } } return x } '
         '{ l = scrub($0); ll = tolower(l); if (ll ~ /error|fail|fatal|panic|exception|traceback|out of memory|refused|cannot|unable|killed|not found|no such|denied|invalid|unsupported|abort|segmentation|could not|err/) print l }\''
         ' | while IFS= read -r e; do L "$e"; done; }; '
@@ -1336,13 +1337,16 @@ class VastProvider:
                 instance_id = str(data.get("new_contract") or data.get("id") or "")
                 if not instance_id:
                     raise VastError("Vast.ai create response has no new_contract id")
-                save_local_session(sid, {
+                record = {
                     "provider": "vast", "instance_id": instance_id, "label": label,
                     "model_id": str(getattr(config, "model_id", "")),
                     "gpu": tier, "timeout": timeout_secs,
                     "ctx_size": int(getattr(config, "ctx_size", 0) or 0),
                     "port": port, "api_key": endpoint_key, "url": "", "pid": os.getpid(),
-                })
+                }
+                if est.hourly_total is not None:
+                    record["hourly_cost"] = float(est.hourly_total)
+                save_local_session(sid, record)
                 session_saved = True
                 if stop_signal[0]:
                     return 0 if stop_signal[0] == signal.SIGINT else 143

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import getpass
 import json
@@ -11,6 +12,7 @@ import re
 import secrets
 import shlex
 import signal
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -113,6 +115,12 @@ class _Stopped(Exception):
         self.sig = sig
 
 
+# Active run's stop_signal list (same thread/context only) and whether a retry
+# sleep is between attempts, so a 429 backoff does not delay Ctrl+C / SIGTERM.
+_RUN_STOP: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar("runpod_stop_signal", default=None)
+_RETRY_SLEEPING: contextvars.ContextVar[bool] = contextvars.ContextVar("runpod_retry_sleeping", default=False)
+
+
 def api_key() -> str:
     """RUNPOD_API_KEY or provider config (`api_key` / `runpod_api_key`)."""
     env = os.environ.get("RUNPOD_API_KEY", "").strip()
@@ -167,7 +175,7 @@ def _retry_after_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
         raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
     if raw:
         try:
-            return max(0.0, float(raw))
+            number = float(raw)
         except ValueError:
             try:
                 when = parsedate_to_datetime(raw)
@@ -176,6 +184,9 @@ def _retry_after_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
                 return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
             except (TypeError, ValueError, OverflowError):
                 pass
+        else:
+            if math.isfinite(number):
+                return max(0.0, number)
     return float(2 ** attempt)
 
 
@@ -217,9 +228,21 @@ def _request(
             except Exception:
                 pass
             if exc.code == 429 and attempt < RATE_LIMIT_RETRIES:
+                stop = _RUN_STOP.get()
+                if method == "POST" and stop is not None and stop[0]:
+                    raise _Stopped(stop[0])
                 delay = _retry_after_seconds(exc, attempt)
                 attempt += 1
-                time.sleep(delay)
+                if method == "POST" and stop is not None:
+                    token = _RETRY_SLEEPING.set(True)
+                    try:
+                        time.sleep(delay)
+                    finally:
+                        _RETRY_SLEEPING.reset(token)
+                    if stop[0]:
+                        raise _Stopped(stop[0])
+                else:
+                    time.sleep(delay)
                 continue
             raise RunPodError(_error_message(exc, body, *sensitive), status=exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -342,6 +365,15 @@ def watchdog_script(timeout_secs: int) -> str:
         '  kill -KILL "$server_pid" 2>/dev/null || true\n'
         ') &\n'
         'watchdog_pid=$!\n'
+        'stop_server() {\n'
+        '  trap - HUP INT TERM\n'
+        '  kill "$watchdog_pid" 2>/dev/null || true\n'
+        '  kill -TERM "$server_pid" 2>/dev/null || true\n'
+        '  exit "$1"\n'
+        '}\n'
+        "trap 'stop_server 129' HUP\n"
+        "trap 'stop_server 130' INT\n"
+        "trap 'stop_server 143' TERM\n"
         'wait "$server_pid"\n'
         'status=$?\n'
         'kill "$watchdog_pid" 2>/dev/null || true\n'
@@ -916,7 +948,7 @@ class RunPodProvider:
             if cleaning[0]:
                 return
             stop_signal[0] = sig
-            if not creating[0]:
+            if not creating[0] or _RETRY_SLEEPING.get():
                 raise _Stopped(sig)
 
         names = [n for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
@@ -925,6 +957,7 @@ class RunPodProvider:
             previous[sig] = signal.getsignal(sig)
             signal.signal(sig, _handle_signal)
 
+        stop_token = _RUN_STOP.set(stop_signal)
         try:
             last_exc: RunPodError | None = None
             capacity_deadline = time.time() + capacity_wait
@@ -1020,7 +1053,7 @@ class RunPodProvider:
             save_local_session(sid, {
                 "provider": "runpod", "pod_id": pod_id, "pod_name": pod_name,
                 "model_id": str(getattr(config, "model_id", "")),
-                "gpu": active_tier, "timeout": timeout_secs,
+                "gpu": active_tier, "hourly_cost": active_rate, "timeout": timeout_secs,
                 "ctx_size": int(getattr(config, "ctx_size", 0) or 0),
                 "port": port, "api_key": endpoint_key, "url": "", "pid": os.getpid(),
             })
@@ -1080,6 +1113,7 @@ class RunPodProvider:
             return 0
         finally:
             cleaning[0] = True
+            _RUN_STOP.reset(stop_token)
             for sig in previous:
                 signal.signal(sig, signal.SIG_IGN)
             if pod_id and not deleted:
@@ -1094,3 +1128,5 @@ class RunPodProvider:
                 remove_local_session(sid)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+            if pod_id and not deleted and sys.exc_info()[0] is None:
+                return 1

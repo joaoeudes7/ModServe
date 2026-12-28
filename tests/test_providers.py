@@ -17,8 +17,12 @@ from src.providers import (
     save_default_provider,
     save_provider_config,
 )
+from src.providers import runpod, vast
 from src.providers.colab import ColabProvider
 from src.providers.modal import ModalProvider, has_modal_credentials
+from src.providers.runpod import RunPodProvider
+from src.providers.vast import VastProvider
+from conftest import make_session_config as _config
 
 
 class TestProviderRegistry:
@@ -756,3 +760,62 @@ class TestProviderCliCommands:
         with pytest.raises(SystemExit) as exc:
             cli.main()
         assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(("mod", "key_env"), [(runpod, "RUNPOD_API_KEY"), (vast, "VAST_API_KEY")])
+def test_external_provider_build_serve_cmd_uses_hf_file_for_gguf_filename(monkeypatch, mod, key_env):
+    monkeypatch.setenv(key_env, "provider-key")
+    from src.engines import LlamaCppEngine
+
+    seen = {}
+
+    def capture(self, model, api_key="", **kwargs):
+        seen["model"], seen["api_key"], seen["kwargs"] = model, api_key, kwargs
+        return ["/app/llama-server"]
+
+    monkeypatch.setattr(LlamaCppEngine, "serve_cmd", capture)
+    mod.build_serve_cmd(_config())
+    assert seen["model"] == "org/model"
+    assert seen["api_key"] == ""
+    assert "--hf-file" in seen["kwargs"]["extra_args"]
+    assert "model-Q4_K_M.gguf" in seen["kwargs"]["extra_args"]
+
+
+@pytest.mark.parametrize(("mod", "key_env"), [(runpod, "RUNPOD_API_KEY"), (vast, "VAST_API_KEY")])
+def test_external_provider_custom_engine_gets_api_key_and_refuses_without_auth(monkeypatch, mod, key_env):
+    monkeypatch.setenv(key_env, "provider-key")
+    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
+    monkeypatch.setenv(
+        "MODSERVE_ENGINE_CMD",
+        "/usr/bin/server --model {model} --port {port} --api-key {api_key}",
+    )
+    cmd = mod.build_serve_cmd(_config(api_key="endpoint-secret"))
+    assert cmd == ["/usr/bin/server", "--model", "org/model", "--port", "8080", "--api-key", "endpoint-secret"]
+    with pytest.raises(ValueError, match="API key"):
+        mod.build_serve_cmd(_config(api_key=""))
+    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
+    with pytest.raises(ValueError, match="api_key"):
+        mod.build_serve_cmd(_config(api_key="endpoint-secret"))
+
+
+@pytest.mark.parametrize(
+    ("provider_cls", "mod", "key_env"),
+    [(RunPodProvider, runpod, "RUNPOD_API_KEY"), (VastProvider, vast, "VAST_API_KEY")],
+)
+def test_external_provider_run_refuses_custom_engine_without_api_key_placeholder(
+    monkeypatch, capsys, provider_cls, mod, key_env,
+):
+    monkeypatch.setenv(key_env, "provider-key")
+    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
+    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("must not call the provider API")
+
+    for name in ("fetch_catalog", "search_offers"):
+        if hasattr(mod, name):
+            monkeypatch.setattr(mod, name, fail)
+    code = provider_cls().run(_config(api_key="endpoint-secret"))
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "Could not build the server command" in out and "api_key" in out
