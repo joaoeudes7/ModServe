@@ -15,7 +15,7 @@ class MachineSpec:                      # src/providers/__init__.py
     fp16_tflops: float | None = None    # bounds prompt processing
     arch: str = ""
 
-MACHINE_SPECS: dict[str, MachineSpec]   # CPU T4 L4 G4 A10G A100 A100-80GB H100
+MACHINE_SPECS: dict[str, MachineSpec]   # CPU T4 RTX 4060 Ti L4 G4 A10G RTX 3090 A30 A100 RTX 4090 RTX A6000 A40 A100-80GB RTX 5090 L40S H100
 
 machine_tier(name, *, vram=None, rank=None, count=1, **pricing) -> dict
 estimate_decode_tps(tier, active_weights_gb, efficiency=0.6) -> float | None
@@ -81,7 +81,8 @@ Cost is compared inside one provider only (USD vs CU are not mixed).
 | `IMAGE` | `resolve_docker_image()` (only with `docker_image: auto`) |
 
 `effective_machine(provider, preset, ctx)`: keep the preset's GPU if the provider offers it **and**
-the model fits; otherwise the cheapest machine that fits; otherwise the provider's largest.
+the model fits; otherwise the cheapest machine that fits under the provider's price ceiling/availability
+(price-first for `cheapest_gpu` marketplaces, rank-first otherwise); otherwise the provider's largest.
 
 ## 5. Free quota (Kaggle)
 

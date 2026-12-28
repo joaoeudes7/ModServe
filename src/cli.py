@@ -45,6 +45,7 @@ from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
     fitting_tiers,
     sorted_tiers,
     tier_cost,
+    tier_hourly_cost,
     tier_price,
 )
 OUTPUT_BUFFER_LINES = 5000
@@ -296,7 +297,7 @@ def get_sessions():
 
 
 def get_running_session(sid: str) -> dict[str, Any] | None:
-    """A running session's record: Colab/Kaggle runs live in a local file, Modal ones in the Modal Dict."""
+    """A running session's record: notebook/marketplace runs live in a local file, Modal ones in the Modal Dict."""
     from src.local_sessions import load_local_sessions
 
     local = load_local_sessions().get(sid)
@@ -838,11 +839,18 @@ def prompt_for_confirmation(skip_confirmation: bool) -> None:
 
 
 def store_session(config: SessionConfig, provider: str = "") -> None:
+    from src.providers import PROVIDERS
+
     sessions = get_sessions()
     payload = config.to_session_payload()
     # Launcher metadata (status line / reuse); kept out of to_session_payload to preserve its shape.
     payload["started_at"] = time.time()
-    payload["provider"] = provider or os.environ.get("MODSERVE_PROVIDER") or load_default_provider()
+    provider_name = provider or os.environ.get("MODSERVE_PROVIDER") or load_default_provider()
+    payload["provider"] = provider_name
+    info = PROVIDERS.get(provider_name).info if provider_name in PROVIDERS else None
+    rate = tier_hourly_cost(info.gpu_tiers.get(config.gpu_tier, {})) if info is not None else None
+    if rate is not None:
+        payload["hourly_cost"] = rate
     previous = sessions.get(config.sid)
     if isinstance(previous, dict) and previous.get("deployed_app"):
         payload["deployed_app"] = previous["deployed_app"]  # `cancel` still has to stop that app
@@ -1821,16 +1829,17 @@ def cmd_run(args: argparse.Namespace) -> None:
             except Exception as exc:
                 print(f"  {exc}")
                 sys.exit(1)
+        from src.providers import provider_selection_tiers
+
         try:
             if getattr(provider, "price_problem", None) is not None and requested_gpu:
                 problem = provider.price_problem(requested_gpu, max_price)
                 if problem:
                     print(f"  {problem}")
                     sys.exit(1)
-            if hasattr(provider, "selection_tiers"):
-                tiers_for_resolve = provider.selection_tiers(max_price, only_available=not bool(requested_gpu))
-            else:
-                tiers_for_resolve = provider.info.gpu_tiers
+            tiers_for_resolve = provider_selection_tiers(
+                provider.info.name, max_price, only_available=not bool(requested_gpu),
+            )
         except ValueError as exc:
             print(f"  {exc}")
             sys.exit(1)
@@ -1965,10 +1974,10 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 
 def session_url_from_record(sid: str, record: dict[str, Any]) -> str:
-    if record.get("url"):  # notebook providers store their tunnel URL
+    if record.get("url"):  # local-session providers store their tunnel/proxy URL
         return str(record["url"])
     if record.get("provider") in ("colab", "kaggle") or "pid" in record:
-        return ""  # a notebook session whose tunnel is not up yet has no endpoint: never invent a Modal URL
+        return ""  # a local session whose tunnel is not up yet has no endpoint: never invent a Modal URL
     return make_url(
         get_workspace(),
         record.get("gpu", DEFAULT_GPU),
@@ -2210,13 +2219,14 @@ _ENGINE_CMD_HELP = "Custom engine start command template; placeholders: {model} 
 _CACHE_HELP_K = "KV cache type for K (default: auto = best type the image supports; TheTom fork: turbo4, turbo3, turbo2)"
 _CACHE_HELP_V = _CACHE_HELP_K.replace("for K", "for V")
 _IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; the default mainline image supports q8_0/q4_0/f16 KV only; turbo4/3/2 need a TurboQuant image)"
+_GPU_HELP = "GPU tier (default: auto). Modal/Colab: T4, L4, A10G, A100, A100-80GB, H100; RunPod/Vast.ai: e.g. RTX 4090, A100-80GB, H100"
 
 
 def _add_serve_args(parser: argparse.ArgumentParser) -> None:
     _add_provider_arg(parser)
     parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
     parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
-    parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
+    parser.add_argument("--gpu", default="", help=_GPU_HELP)
     parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
     parser.add_argument("--image", default="", help=_IMAGE_HELP)
     parser.add_argument("--engine", default="", help=_ENGINE_HELP)
@@ -2247,7 +2257,7 @@ def _add_serve_args(parser: argparse.ArgumentParser) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab, Kaggle).",
+        description="Deploy or run Hugging Face GGUF models across compute providers (Modal, Google Colab, Kaggle, RunPod, Vast.ai).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -2256,10 +2266,11 @@ Examples:
   %(prog)s run --provider modal --gguf-model Qwen/Qwen3.5-4B-GGUF --timeout 2h
   %(prog)s run --provider colab --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
   %(prog)s run --provider kaggle --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu T4 --timeout 2h
+  %(prog)s run --provider runpod --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu "RTX 4090" --timeout 2h
   %(prog)s deploy --provider modal --gguf-model unsloth/Qwen3.5-4B-GGUF --timeout 1h --gpu T4
   %(prog)s usage --provider colab
 
-First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
+First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle, runpod, vast)
 """,
     )
 
@@ -2327,7 +2338,7 @@ First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
     up_parser.add_argument("project_dir", nargs="?", default=".", help="Project directory (default: .)")
     _add_provider_arg(up_parser)
     up_parser.add_argument("--model", default="", help="Model repo (or repo:filename)")
-    up_parser.add_argument("--gpu", default="", help="GPU tier: T4, L4, A10G, A100, A100-80GB, H100")
+    up_parser.add_argument("--gpu", default="", help=_GPU_HELP)
     up_parser.add_argument("--timeout", default="", help="Duration: 30m, 1h, 2h, 1d")
     up_parser.add_argument("--agent", default="", help="Agent to launch (opencode or none)")
     up_keep_group = up_parser.add_mutually_exclusive_group()
@@ -2461,6 +2472,15 @@ def cmd_publish_binary(args: argparse.Namespace) -> None:
     sys.exit(rc)
 
 
+def _session_hourly_cost(record: dict[str, Any], tiers: dict[str, dict], gpu: str) -> float | None:
+    rate = tier_hourly_cost({"cost_per_hour": record.get("hourly_cost")})
+    if rate is not None:
+        return rate
+    if not gpu:
+        return 0.0
+    return tier_hourly_cost(tiers.get(gpu, {}))
+
+
 def cmd_status_line(args: argparse.Namespace) -> None:
     from src.agents import format_status_line
 
@@ -2468,9 +2488,9 @@ def cmd_status_line(args: argparse.Namespace) -> None:
     color_mode = "tmux" if getattr(args, "tmux", False) else "ansi"
     record = get_running_session(sid)
 
-    if not record:  # Colab/Kaggle runs are not stored as sessions, and a Modal one may be gone: do not claim "0m left"
+    if not record:  # notebook/marketplace runs live locally and a Modal one may be gone: do not claim "0m left"
         dot = "#[fg=yellow]○#[default]" if color_mode == "tmux" else "\033[33m○\033[0m"
-        print(f"{dot} {sid} · session not found (not a Modal session, or already stopped)")
+        print(f"{dot} {sid} · session not found (not an active session, or already stopped)")
         return
     if record.get("cancelled"):
         model = str(record.get("model_id", sid))
@@ -2509,8 +2529,8 @@ def cmd_status_line(args: argparse.Namespace) -> None:
     info = PROVIDERS[provider].info if provider in PROVIDERS else None
     tiers = info.gpu_tiers if info else GPU_TIERS
     cost_unit = info.cost_unit if info else "usd"
-    hourly = tier_cost(tiers.get(gpu, {})) if gpu else 0.0
-    est_cost = hourly * (elapsed / 3600.0)
+    hourly = _session_hourly_cost(record, tiers, gpu)
+    est_cost = hourly * (elapsed / 3600.0) if hourly is not None else None
     ctx_size = int(record.get("ctx_size", _default_ctx_size()))
     agent = str(record.get("agent", ""))
     print(
@@ -2543,7 +2563,7 @@ def _find_reusable_session(model: str = "", gpu: str = "", provider: str = "") -
         if provider and rec_provider != provider:
             continue
         if not record.get("url") and (rec_provider in ("colab", "kaggle") or "pid" in record):
-            continue  # a notebook session whose tunnel is not up yet has no endpoint to reuse
+            continue  # a local session whose tunnel is not up yet has no endpoint to reuse
         deadline = _session_deadline(record)
         if deadline > 0 and now >= deadline:
             continue  # expired keep-alive record
@@ -2629,8 +2649,9 @@ def cmd_up(args: argparse.Namespace) -> None:
             sys.exit(1)
         if is_external:
             sys.exit(
-                f"`up --agent` supports Modal only: {info_wanted.display_name} runs inside a blocking notebook session. "
-                f"Start it with `modserve run --provider {provider} ...` (or the TUI), then press `a` for the agent."
+                f"`up --agent` supports Modal only: {info_wanted.display_name} runs through `modserve run` "
+                f"(a blocking session). Start it with `modserve run --provider {provider} ...` (or the TUI), "
+                "then press `a` for the agent."
             )
     model = str(cfg.get("model", ""))
     gpu = str(cfg.get("gpu", ""))
@@ -2699,7 +2720,7 @@ def cmd_up(args: argparse.Namespace) -> None:
         )
         cmd_run(run_args)
         started_now = True
-        started = get_running_session(sid)  # checks local_sessions (Colab/Kaggle) and Modal Dict
+        started = get_running_session(sid)  # checks local_sessions (notebook/marketplace) and Modal Dict
         if isinstance(started, dict):
             record = started
             base_url = session_url_from_record(sid, record)

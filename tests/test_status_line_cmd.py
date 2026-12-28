@@ -27,6 +27,46 @@ def test_status_line_expired_and_colab_units(monkeypatch, capsys):
     assert "CUs" in capsys.readouterr().out  # Colab bills compute units, not dollars
 
 
+def test_status_line_uses_session_rate_and_unknown_instead_of_infinity(monkeypatch, capsys):
+    import src.cli as cli
+    from src.providers import PROVIDERS
+
+    now = time.time()
+    base = {"model_id": "org/m-GGUF", "gpu": "RTX 4090", "provider": "runpod", "timeout": 3600,
+            "started_at": now - 3600, "ctx_size": 8192}
+    provider = PROVIDERS["runpod"]
+    saved = {k: dict(v) for k, v in provider.info.gpu_tiers.items()}
+    try:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers["RTX 4090"] = {"vram": 24, "rank": 4, "available": True}
+        monkeypatch.setattr(cli, "get_sessions", lambda: {
+            "live": {**base, "hourly_cost": 0.44},
+            "unknown": dict(base),
+        })
+        cli.cmd_status_line(argparse.Namespace(sid="live", tmux=False))
+        live = capsys.readouterr().out
+        assert "~$0.44" in live and "inf" not in live
+        cli.cmd_status_line(argparse.Namespace(sid="unknown", tmux=False))
+        unknown = capsys.readouterr().out
+        assert "cost unknown" in unknown and "inf" not in unknown
+    finally:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update(saved)
+
+
+def test_store_session_persists_real_hourly_rate(monkeypatch):
+    import src.cli as cli
+
+    sessions: dict = {}
+    monkeypatch.setattr(cli, "get_sessions", lambda: sessions)
+    config = cli.SessionConfig(
+        sid="s1", model_id="org/m", hf_token="", api_key="", timeout_secs=3600,
+        gpu_tier="A100", suffix="", gguf_model="", gguf_filename="",
+    )
+    cli.store_session(config, provider="modal")
+    assert sessions["s1"]["hourly_cost"] == 2.19
+
+
 def test_launch_reads_the_session_record(monkeypatch):
     import src.cli as cli
 

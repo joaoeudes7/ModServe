@@ -505,6 +505,67 @@ def test_effective_machine_respects_provider_and_vram() -> None:
     assert effective_machine("modal", nine_b, 8000) == "T4"  # short context: preset kept
 
 
+def test_effective_machine_respects_max_price_availability_and_cheapest_order(monkeypatch, tmp_path) -> None:
+    from src.providers import PROVIDERS
+    from src.tui.state import effective_machine, machine_choices, machine_options
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    provider = PROVIDERS["runpod"]
+    saved = {k: dict(v) for k, v in provider.info.gpu_tiers.items()}
+    try:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update({
+            # Over RunPod's $0.80/h <=24GB ceiling, even though it is the cheapest fitting card.
+            "RTX 4090": {"vram": 24, "rank": 4, "cost_per_hour": 0.90, "available": True},
+            "RTX 5090": {"vram": 32, "rank": 5, "cost_per_hour": 0.50, "available": True},
+            "A100-80GB": {"vram": 80, "rank": 5, "cost_per_hour": 2.50, "available": True},
+            "H100": {"vram": 80, "rank": 6, "cost_per_hour": 3.50, "available": False},
+        })
+        preset = {"gpu": "RTX 4090", "params_b": 7.0, "cache": "q8_0"}
+        need = lambda gpu: 20.0  # noqa: E731
+        # 4090 is over the ceiling, H100 unavailable; 5090 is cheapest available under the ceiling.
+        assert effective_machine("runpod", preset, 32000, need_fn=need) == "RTX 5090"
+        assert machine_choices("runpod") == ["RTX 5090", "A100-80GB", "H100"]
+        assert [o.name for o in machine_options("runpod", 7.0, 32000, "q8_0", need_gb=20.0)] == ["RTX 5090", "A100-80GB"]
+        assert next(o for o in machine_options("runpod", 7.0, 32000, "q8_0", need_gb=20.0) if o.name == "RTX 5090").recommended
+    finally:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update(saved)
+
+
+def test_provider_snapshot_refresh_and_balance_never_mutate_live_catalog_off_thread(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from src.providers import PROVIDERS, apply_provider_snapshot, refresh_catalog_snapshot
+    from src.tui.state import fetch_provider_balance
+
+    class Fake:
+        info = SimpleNamespace(gpu_tiers={"Old": {"vram": 16, "rank": 1, "cost_per_hour": 1.0}})
+        _catalog_loaded_at = 0.0
+
+        def refresh_catalog(self):
+            self.info.gpu_tiers.clear()
+            self.info.gpu_tiers.update({"New": {"vram": 24, "rank": 2, "cost_per_hour": 0.5}})
+            self._catalog_loaded_at = 12.0
+
+        def balance(self):
+            self.refresh_catalog()
+            return {"balance": "$1.00"}
+
+    fake = Fake()
+    live_before = fake.info.gpu_tiers
+    clone = refresh_catalog_snapshot(fake)
+    assert set(fake.info.gpu_tiers) == {"Old"} and fake._catalog_loaded_at == 0.0  # live untouched during refresh
+    assert clone is not None and set(clone.info.gpu_tiers) == {"New"}
+    apply_provider_snapshot(fake, clone)
+    assert set(fake.info.gpu_tiers) == {"New"} and fake.info.gpu_tiers is not live_before and fake._catalog_loaded_at == 12.0
+
+    monkeypatch.setitem(PROVIDERS, "runpod", fake)
+    fake.info.gpu_tiers = {"Old": {"vram": 16, "rank": 1, "cost_per_hour": 1.0}}
+    assert fetch_provider_balance("runpod") == {"balance": "$1.00"}
+    assert set(fake.info.gpu_tiers) == {"Old"}  # balance's internal refresh stays on its copy
+
+
 def test_agent_dialog_options_and_last_agent_persistence(tmp_path, monkeypatch) -> None:
     import stat
 

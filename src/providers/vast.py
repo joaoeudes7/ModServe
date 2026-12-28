@@ -1,6 +1,7 @@
 """Vast.ai GPU instances provider (REST API v0/v1, direct offers, cloudflared quick tunnel, pay-per-second)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import re
 import secrets
 import shlex
 import signal
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -65,12 +67,12 @@ VAST_GPU_NAMES: dict[str, tuple[str, ...]] = {
     "RTX 4090": ("RTX 4090",),
     "A30": ("A30",),
     "RTX 5090": ("RTX 5090",),
-    "A100": ("A100 PCIe", "A100 SXM4"),
+    "A100": ("A100 PCIE", "A100 SXM4"),
     "RTX A6000": ("RTX A6000",),
     "A40": ("A40",),
     "L40S": ("L40S",),
-    "A100-80GB": ("A100 PCIe", "A100 SXM4"),
-    "H100": ("H100 PCIe", "H100 SXM"),
+    "A100-80GB": ("A100 PCIE", "A100 SXM4"),
+    "H100": ("H100 PCIE", "H100 SXM"),
 }
 
 # Static shape for pickers before the first catalog refresh; prices come from POST /api/v0/bundles/.
@@ -241,11 +243,18 @@ def rent_instance(key: str, offer_id: Any, payload: dict[str, Any]) -> dict[str,
 def destroy_instance(key: str, instance_id: Any) -> bool:
     """Delete (destroy) an instance. False when it was already gone (404)."""
     try:
-        _request("DELETE", f"/api/v0/instances/{instance_id}/", key)
+        data = _request("DELETE", f"/api/v0/instances/{instance_id}/", key)
     except VastError as exc:
         if exc.status == 404:
             return False
         raise
+    if isinstance(data, dict) and data.get("success") is False:
+        parts = [str(data.get("msg") or data.get("detail") or "").strip()]
+        error = str(data.get("error") or "").strip()
+        if error:
+            parts.append(error)
+        detail = ": ".join(p for p in parts if p) or "success=false"
+        raise VastError(_scrub(f"Vast.ai API destroy failed: {detail}", key), status=200)
     return True
 
 
@@ -382,23 +391,49 @@ def estimate_offer_cost(
     timeout_secs: int,
     model_size_gb: float | None = None,
     disk_gb: int | None = None,
+    priced_disk_gb: int | None = None,
 ) -> CostEstimate:
     """Single cost model for Vast offers: GPU + storage (all-in `dph_total`), transfer and session total.
 
-    The offer search passes `allocated_storage=disk_gb`, so `dph_total` already includes storage for that disk;
+    The offer search passes `allocated_storage`, so `dph_total` already includes storage for that allocation;
     `search.gpuCostPerHour`/`search.diskHour` are the breakdown and must never be added on top of `dph_total`.
+    When `priced_disk_gb` is known and differs from `disk_gb`, the storage part is rescaled to `disk_gb`.
     """
-    del disk_gb  # the searched offer price already reflects allocated_storage (do not count storage twice)
     hours = max(0, int(timeout_secs)) / 3600.0
-    hourly = _offer_hourly_total(offer)
-    if hourly is None:
+    raw_hourly = _offer_hourly_total(offer)
+    if raw_hourly is None:
         return CostEstimate(unit="usd", duration_hours=hours)
     search = offer.get("search") if isinstance(offer.get("search"), dict) else {}
     gpu = _num(search.get("gpuCostPerHour"))
     storage = _num(search.get("diskHour"))
+    if storage is None:
+        storage = _num(offer.get("storage_total_cost"))
+    hourly: float | None = raw_hourly
+    requested_disk = max(0, int(disk_gb)) if disk_gb is not None else None
+    priced_disk = max(0, int(priced_disk_gb)) if priced_disk_gb is not None else None
+    monthly = _num(offer.get("storage_cost"))
+    adjust = requested_disk is not None and (
+        (priced_disk is not None and requested_disk != priced_disk)
+        or (priced_disk is None and monthly is not None)
+    )
+    if adjust:
+        new_storage: float | None = None
+        if monthly is not None:
+            new_storage = monthly * requested_disk / 730.0
+        elif storage is not None and priced_disk is not None and priced_disk > 0:
+            new_storage = storage * requested_disk / priced_disk
+        if new_storage is not None:
+            if storage is not None:
+                hourly = raw_hourly - storage + new_storage
+            else:
+                hourly = gpu + new_storage if gpu is not None else None
+            storage = new_storage
+        else:
+            storage = None
+            hourly = None
     transfer: float | None = None
     total: float | None = None
-    if model_size_gb is not None:
+    if hourly is not None and model_size_gb is not None:
         size = max(0.0, float(model_size_gb))
         inet_cost = _num(offer.get("inet_down_cost"))
         inet = _num(offer.get("inet_down"))  # Mbps per Vast docs (offer card: network bandwidth in Mbps)
@@ -465,7 +500,7 @@ def _offer_meets_requirements(offer: dict[str, Any], requirements: OfferRequirem
     vram_gb = _offer_vram_gb(offer)
     if vram_gb < MIN_GPU_VRAM_GB:
         return False
-    if vram_load(requirements.required_vram_gb, vram_gb) > 1.0:
+    if requirements.required_vram_gb > 0 and vram_load(requirements.required_vram_gb, vram_gb) > 1.0:
         return False
     if not _version_ge(offer.get("cuda_max_good"), _required_cuda(requirements, tier)):
         return False
@@ -511,6 +546,7 @@ def select_offers(offers: list[dict[str, Any]], requirements: OfferRequirements)
             timeout_secs=requirements.timeout_secs,
             model_size_gb=requirements.model_size_gb,
             disk_gb=requirements.disk_gb,
+            priced_disk_gb=requirements.disk_gb,
         )
         if est.hourly_total is None:
             continue
@@ -535,7 +571,12 @@ def default_max_price_for(vram_gb: float) -> float:
 
 
 def _safe_sid(sid: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_" else "-" for c in str(sid or "current"))[:40]
+    raw = str(sid or "current")
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in raw)
+    if len(safe) <= 40:
+        return safe
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{safe[:31]}-{digest}"
 
 
 def _safe_tier(tier: str) -> str:
@@ -602,23 +643,34 @@ def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_
         '"https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1 && return 0; '
         'n=$((n+1)); sleep 10; done; kill -TERM 1 2>/dev/null || true; }; '
     )
+    logging = (
+        "T=${TMPDIR:-/tmp}; S=$T/modserve-server.log; C=$T/cloudflared.log; B=$T/cloudflared; "
+        'O=${MODSERVE_LOG:-/proc/1/fd/1}; ( : >> "$O" ) 2>/dev/null || O=/dev/stdout; '
+        'L() { printf \'%s\\n\' "$*"; if [ "$O" != /dev/stdout ]; then printf \'%s\\n\' "$*" >> "$O" 2>/dev/null; fi; }; '
+        'E() { { tail -n 100 "$S" 2>/dev/null; [ -f "$C" ] && tail -n 50 "$C"; } | awk \''
+        'BEGIN { for (n in ENVIRON) if (n ~ /(KEY|TOKEN|SECRET|PASSWORD)/ && length(ENVIRON[n]) >= 4) s[++c] = ENVIRON[n] } '
+        'function scrub(x, i, t, j) { for (j = 1; j <= c; j++) { t = s[j]; i = index(x, t); while (i) { x = substr(x, 1, i - 1) "***" substr(x, i + length(t)); i = index(x, t) } } return x } '
+        '{ l = scrub($0); ll = tolower(l); if (ll ~ /error|fail|fatal|panic|exception|traceback|out of memory|refused|cannot|unable|killed|not found|no such|denied|invalid|unsupported|abort|segmentation|could not|err/) print l }\''
+        ' | while IFS= read -r e; do L "$e"; done; }; '
+    )
     script = (
-        "set -u; " + destroy +
+        "set -u; " + logging + destroy +
         f"( sleep {watchdog_secs}; D ) >/dev/null 2>&1 & "
-        f"nohup {serve} >/tmp/modserve-server.log 2>&1 & SP=$!; "
-        '( while kill -0 "$SP" 2>/dev/null; do sleep 5; done; D ) >/dev/null 2>&1 & '
+        f"nohup {serve} >\"$S\" 2>&1 & SP=$!; "
+        '( while kill -0 "$SP" 2>/dev/null; do sleep 5; done; E; D ) >/dev/null 2>&1 & '
         'ARCH=$(uname -m); if [ "$ARCH" = "aarch64" ]; then CF=cloudflared-linux-arm64; '
         f"SHA={arm_sha}; else CF=cloudflared-linux-amd64; SHA={amd_sha}; fi; "
         "if curl -fsSL --connect-timeout 10 --max-time 120 "
         f'"https://github.com/cloudflare/cloudflared/releases/download/{version}/$CF" '
-        "-o /tmp/cloudflared && printf '%s  %s\\n' \"$SHA\" /tmp/cloudflared | sha256sum -c - >/dev/null 2>&1 "
-        "&& chmod +x /tmp/cloudflared; then "
-        f"(nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:{int(port)} "
-        ">/tmp/cloudflared.log 2>&1 &); else D; fi; "
+        '-o "$B" 2>>"$S" && printf \'%s  %s\\n\' "$SHA" "$B" | sha256sum -c - >/dev/null 2>&1 '
+        '&& chmod +x "$B"; then '
+        f'(nohup "$B" tunnel --no-autoupdate --url http://127.0.0.1:{int(port)} >"$C" 2>&1 &); '
+        'else E; L "cloudflared download or checksum failed"; D; fi; '
         'U=""; i=0; while [ $i -lt 45 ] && [ -z "$U" ]; do sleep 2; '
-        'U=$(grep -o "https://[a-z0-9-]*\\.trycloudflare\\.com" /tmp/cloudflared.log 2>/dev/null | head -1); '
+        'U=$(grep -o "https://[a-z0-9-]*\\.trycloudflare\\.com" "$C" 2>/dev/null | head -1); '
         'i=$((i+1)); done; '
-        f'echo "{TUNNEL_MARKER}$U"'
+        'E; '
+        f'L "{TUNNEL_MARKER}$U"'
     )
     if len(script) > 4048:
         raise ValueError("onstart script exceeds Vast.ai's 4048 character limit")
@@ -921,7 +973,7 @@ class VastProvider:
             raise VastError("Vast.ai API key not found")
         disk_gb = self._catalog_disk_gb()
         req = OfferRequirements(
-            required_vram_gb=MIN_GPU_VRAM_GB,
+            required_vram_gb=0.0,
             model_size_gb=None,
             timeout_secs=3600,
             disk_gb=disk_gb,
@@ -937,7 +989,9 @@ class VastProvider:
             tier = offer_gpu_tier(offer)
             if tier not in LLM_GPU_TIERS:
                 continue
-            est = estimate_offer_cost(offer, timeout_secs=3600, model_size_gb=0.0, disk_gb=disk_gb)
+            est = estimate_offer_cost(
+                offer, timeout_secs=3600, model_size_gb=0.0, disk_gb=disk_gb, priced_disk_gb=disk_gb,
+            )
             if est.hourly_total is None:
                 continue
             prev = best.get(tier)
@@ -949,7 +1003,9 @@ class VastProvider:
             spec = MACHINE_SPECS.get(tier)
             if spec is None:
                 continue
-            est = estimate_offer_cost(offer, timeout_secs=3600, model_size_gb=0.0, disk_gb=disk_gb)
+            est = estimate_offer_cost(
+                offer, timeout_secs=3600, model_size_gb=0.0, disk_gb=disk_gb, priced_disk_gb=disk_gb,
+            )
             if est.hourly_total is None:
                 continue
             tiers[tier] = machine_tier(
@@ -962,7 +1018,7 @@ class VastProvider:
             raise VastError("Vast.ai search returned no available offers")
         self.info.gpu_tiers.clear()
         self.info.gpu_tiers.update(tiers)
-        self._tier_offers = best
+        self._tier_offers = {tier: {**offer, "_priced_disk_gb": disk_gb} for tier, offer in best.items()}
         self._catalog_loaded = True
         return offers
 
@@ -989,11 +1045,13 @@ class VastProvider:
         offer = self._tier_offers.get(gpu_tier) if self._catalog_loaded else None
         if offer is None:
             return CostEstimate(unit="usd", duration_hours=hours)
+        priced = _num(offer.get("_priced_disk_gb"))
         return estimate_offer_cost(
             offer,
             timeout_secs=timeout_secs,
             model_size_gb=model_size_gb,
             disk_gb=disk_gb if disk_gb is not None else self._catalog_disk_gb(),
+            priced_disk_gb=int(priced) if priced is not None else self._catalog_disk_gb(),
         )
 
     def usage(self) -> None:
@@ -1141,7 +1199,7 @@ class VastProvider:
         if required_vram <= 0:
             tier = str(getattr(config, "gpu_tier", "") or "")
             spec = MACHINE_SPECS.get(tier)
-            required_vram = float(spec.vram_gb) if spec else float(MIN_GPU_VRAM_GB)
+            required_vram = float(spec.vram_gb) * USABLE_VRAM_FRACTION if spec else 0.0
         model_size_gb = getattr(config, "file_size_gb", None)
         try:
             max_price = configured_max_price("vast", str(getattr(config, "max_price", "") or ""))
@@ -1218,6 +1276,7 @@ class VastProvider:
                 tier = offer_gpu_tier(offer)
                 est = estimate_offer_cost(
                     offer, timeout_secs=timeout_secs, model_size_gb=model_size_gb, disk_gb=disk_gb,
+                    priced_disk_gb=disk_gb,
                 )
                 gpu_name = str(offer.get("gpu_name") or tier)
                 region = str(offer.get("geolocation") or "unknown")
@@ -1385,3 +1444,5 @@ class VastProvider:
                 remove_local_session(sid)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+            if instance_id and not deleted and sys.exc_info()[0] is None:
+                return 1

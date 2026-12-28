@@ -95,3 +95,22 @@ def test_record_session_agent_updates_local_session(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "get_sessions", lambda: (_ for _ in ()).throw(AssertionError("should not touch Modal Dict")))
     cli._record_session_agent("colab-1", "opencode")
     assert ls.load_local_sessions()["colab-1"]["agent"] == "opencode"
+
+
+def test_marketplace_local_session_persists_catalog_rate(monkeypatch, tmp_path):
+    from src.providers import PROVIDERS
+
+    path = tmp_path / "local-sessions.json"
+    monkeypatch.setenv("MODSERVE_LOCAL_SESSIONS_PATH", str(path))
+    provider = PROVIDERS["runpod"]
+    saved = {k: dict(v) for k, v in provider.info.gpu_tiers.items()}
+    try:
+        provider.info.gpu_tiers["RTX 4090"] = {"vram": 24, "rank": 4, "cost_per_hour": 0.44, "available": True}
+        ls.save_local_session("rp", {"provider": "runpod", "gpu": "RTX 4090", "timeout": 3600, "pid": os.getpid()})
+        assert ls.load_local_sessions()["rp"]["hourly_cost"] == 0.44
+        ls.save_local_session("real", {"provider": "runpod", "gpu": "RTX 4090", "timeout": 3600,
+                                       "pid": os.getpid(), "hourly_cost": 0.61})
+        assert ls.load_local_sessions()["real"]["hourly_cost"] == 0.61  # provider-reported rate wins
+    finally:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update(saved)

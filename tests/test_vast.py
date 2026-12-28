@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,7 +154,7 @@ def test_select_offers_filters_units_reliability_cuda_disk_port_price():
                search={"gpuCostPerHour": 1.2, "diskHour": 0.10, "totalHour": 1.30}),  # over 32-48 cap
         _offer(id=14, gpu_ram=10240),  # 10GB offer
         _offer(id=15, gpu_name="A100 SXM4", gpu_ram=81920, dph_total=2.50),  # A100-80GB tier, under 3.00
-        _offer(id=16, gpu_name="A100 PCIe", gpu_ram=40960, dph_total=1.10),  # A100 40GB tier, under 1.20
+        _offer(id=16, gpu_name="A100 PCIE", gpu_ram=40960, dph_total=1.10),  # A100 40GB tier, under 1.20
         _offer(id=17, gpu_name="A100X", gpu_ram=81920),  # not one of the listed GPUs
         _offer(id=18, gpu_name="H100 NVL", gpu_ram=94208),  # not the 80GB H100 tier
     ]
@@ -222,7 +223,7 @@ def test_catalog_refresh_prices_storage_and_price_limits(monkeypatch, tmp_path):
                search={"gpuCostPerHour": 0.45, "diskHour": 0.05}),
         _offer(id=3, gpu_name="A100 SXM4", gpu_ram=81920, dph_total=2.50),
         _offer(id=4, gpu_name="L40S", gpu_ram=49152, dph_total=1.60),
-        _offer(id=5, gpu_name="H100 PCIe", gpu_ram=81920, dph_total=3.50),
+        _offer(id=5, gpu_name="H100 PCIE", gpu_ram=81920, dph_total=3.50),
     ]
     transport = _Transport({("POST", "/api/v0/bundles"): lambda req: _Response({"offers": offers})})
     monkeypatch.setattr(vast, "_open_api", transport)
@@ -273,7 +274,7 @@ def test_search_payload_uses_allocated_storage_and_units():
     assert payload["direct_port_count"] == {"gte": 1}
     assert payload["order"] == [["dph_total", "asc"]]
     names = payload["gpu_name"]["in"]
-    assert "RTX 4090" in names and "H100 SXM" in names and "A100 PCIe" in names
+    assert "RTX 4090" in names and "H100 PCIE" in names and "H100 SXM" in names and "A100 PCIE" in names
     filtered = vast.build_search_payload(OfferRequirements(required_vram_gb=20.0, gpu="RTX 4090"))
     assert filtered["gpu_name"]["in"] == ["RTX 4090"]
 
@@ -647,9 +648,15 @@ def test_cancel_matches_exact_session_pattern_not_prefix(monkeypatch, tmp_path, 
 def test_cancel_handles_sanitised_and_truncated_sids(monkeypatch):
     _use_key(monkeypatch)
     long_sid = "a" * 50
+    other_long_sid = "a" * 40 + "b" * 10
+    long_label = vast._instance_label(long_sid, "RTX 4090")
+    other_label = vast._instance_label(other_long_sid, "RTX 4090")
+    assert long_label != other_label
+    assert len(vast._safe_sid(long_sid)) <= 40
     instances = [
         {"id": 21, "label": "modserve-dev-1-RTX-4090-abc123"},
-        {"id": 22, "label": f"modserve-{'a' * 40}-RTX-4090-def456"},
+        {"id": 22, "label": long_label},
+        {"id": 23, "label": other_label},
     ]
     transport = _instance_transport(instances)
     monkeypatch.setattr(vast, "_open_api", transport)
@@ -661,6 +668,11 @@ def test_cancel_handles_sanitised_and_truncated_sids(monkeypatch):
         "https://console.vast.ai/api/v0/instances/21/",
         "https://console.vast.ai/api/v0/instances/22/",
     ]
+    # Same 40-character prefix must not select the other session's instance.
+    transport2 = _instance_transport([{"id": 23, "label": other_label}])
+    monkeypatch.setattr(vast, "_open_api", transport2)
+    provider.cancel(long_sid)
+    assert not any(c[0] == "DELETE" for c in transport2.calls)
 
 
 def test_cancel_and_open_refuse_ambiguous_sid(monkeypatch, capsys):
@@ -1103,6 +1115,7 @@ def test_cli_external_run_prints_generated_key_and_passes_capacity_wait(monkeypa
 
     stub = StubProvider()
     monkeypatch.setattr(cli, "_resolve_provider", lambda args: stub)
+    monkeypatch.setitem(PROVIDERS, provider_name, stub)
     monkeypatch.setattr(cli, "_with_default_file", lambda sel, tok: sel)
     monkeypatch.setattr(cli, "_apply_docker_image", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_preflight", lambda *a: None)
@@ -1174,3 +1187,153 @@ def test_tui_fallback_controls_follow_provider_capability(monkeypatch, tmp_path)
             assert len(app.screen.query("#vast-fallback-mode")) == 0
 
     asyncio.run(_run())
+
+
+def test_catalog_refresh_keeps_16gb_gpu(monkeypatch):
+    _use_key(monkeypatch)
+    provider = VastProvider()
+    offer = _offer(
+        id=1, gpu_name="RTX 4060 Ti", gpu_ram=16384, dph_total=0.25,
+        search={"gpuCostPerHour": 0.20, "diskHour": 0.05, "totalHour": 0.25},
+    )
+    offers = [offer]
+    transport = _Transport({
+        ("POST", "/api/v0/bundles"): lambda req: _Response({"offers": offers}),
+    })
+    monkeypatch.setattr(vast, "_open_api", transport)
+    provider.refresh_catalog()
+    assert provider.info.gpu_tiers["RTX 4060 Ti"]["cost_per_hour"] == pytest.approx(0.25)
+
+
+def test_run_unknown_model_size_accepts_requested_tier(monkeypatch, tmp_path):
+    provider, _key, created, destroyed = _run_setup(monkeypatch, tmp_path)
+    code = provider.run(_config(required_vram_gb=0.0, file_size_gb=None, gpu_tier="RTX 4090", timeout_secs=0))
+    assert code == 0
+    assert created and destroyed == ["701"]
+
+
+def test_destroy_instance_treats_success_false_as_failure(monkeypatch, tmp_path):
+    key = _use_key(monkeypatch, "vast-secret-key")
+    transport = _Transport({
+        ("DELETE", "/api/v0/instances/9/"): lambda req: _Response({
+            "success": False, "error": "not_authorized", "msg": "cannot destroy",
+        }),
+    })
+    monkeypatch.setattr(vast, "_open_api", transport)
+    with pytest.raises(VastError) as caught:
+        vast.destroy_instance(key, 9)
+    assert caught.value.status == 200
+    assert "cannot destroy" in str(caught.value)
+    assert key not in str(caught.value)
+
+    local_sessions.save_local_session("s1", {"provider": "vast", "instance_id": "9"})
+    VastProvider().cancel("s1")
+    assert local_sessions.load_local_sessions()["s1"]["instance_id"] == "9"
+
+
+def test_estimate_cost_honours_requested_disk_gb(monkeypatch, tmp_path):
+    _use_key(monkeypatch)
+    provider = VastProvider()
+    offer = _offer(
+        id=1, dph_total=0.44,
+        search={"gpuCostPerHour": 0.40, "diskHour": 0.04, "totalHour": 0.44},
+    )
+    offers = [offer]
+    transport = _Transport({("POST", "/api/v0/bundles"): lambda req: _Response({"offers": offers})})
+    monkeypatch.setattr(vast, "_open_api", transport)
+    provider.refresh_catalog()
+    same = provider.estimate_cost("RTX 4090", 3600, model_size_gb=0.0)
+    assert same.storage_per_hour == pytest.approx(0.04)
+    assert same.hourly_total == pytest.approx(0.44)
+    bigger = provider.estimate_cost("RTX 4090", 3600, disk_gb=100, model_size_gb=0.0)
+    assert bigger.gpu_per_hour == pytest.approx(0.40)
+    assert bigger.storage_per_hour == pytest.approx(0.08)
+    assert bigger.hourly_total == pytest.approx(0.48)
+    assert bigger.total_session == pytest.approx(0.48)
+    smaller = provider.estimate_cost("RTX 4090", 3600, disk_gb=25, model_size_gb=0.0)
+    assert smaller.storage_per_hour == pytest.approx(0.02)
+    assert smaller.hourly_total == pytest.approx(0.42)
+    priced_with_rate = _offer(
+        storage_cost=0.15, dph_total=0.44,
+        search={"gpuCostPerHour": 0.40, "diskHour": 0.04, "totalHour": 0.44},
+    )
+    from_rate = estimate_offer_cost(priced_with_rate, timeout_secs=3600, disk_gb=73, model_size_gb=0.0)
+    expected_storage = 0.15 * 73 / 730
+    assert from_rate.storage_per_hour == pytest.approx(expected_storage)
+    assert from_rate.hourly_total == pytest.approx(0.44 - 0.04 + expected_storage)
+
+
+def test_final_destroy_failure_returns_nonzero_and_keeps_local_record(monkeypatch, tmp_path, capsys):
+    provider, _key, _created, _destroyed = _run_setup(monkeypatch, tmp_path)
+    attempts: list[str] = []
+
+    def fail(k, instance_id):
+        attempts.append(str(instance_id))
+        raise VastError("destroy failed", status=503)
+
+    monkeypatch.setattr(vast, "destroy_instance", fail)
+    monkeypatch.setattr(vast.time, "sleep", lambda seconds: None)
+    code = provider.run(_config(timeout_secs=0))
+    assert code == 1
+    assert attempts == ["701", "701", "701"]
+    assert local_sessions.load_local_sessions()["s1"]["instance_id"] == "701"
+    out = capsys.readouterr().out
+    assert "may still be running" in out
+
+
+def test_onstart_marker_and_errors_reach_container_log(monkeypatch, tmp_path):
+    _use_key(monkeypatch)
+    onstart = vast.build_onstart(["llama-server", "--port", "8080"], port=8080, timeout_secs=3600)
+    assert "/proc/1/fd/1" in onstart
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+
+    def stub(name: str, body: str) -> None:
+        path = bindir / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+
+    stub("curl", """out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -n "$out" ]; then
+  cat > "$out" <<'CLOUDFLARED'
+#!/bin/sh
+echo "INF tunnel https://fast-blue-cat.trycloudflare.com"
+CLOUDFLARED
+  exit 0
+fi
+exit 0
+""")
+    stub("llama-server", """echo "loading model"
+echo "error: CUDA out of memory using $LLAMA_API_KEY, $HF_TOKEN and $CONTAINER_API_KEY"
+exit 1
+""")
+    stub("sha256sum", "cat >/dev/null\nexit 0\n")
+    stub("sleep", "exec /bin/sleep 0.01\n")
+    script_path = tmp_path / "onstart.sh"
+    script_path.write_text(onstart)
+    container_log = tmp_path / "container.log"
+    env = os.environ.copy()
+    env["PATH"] = f"{bindir}:{env.get('PATH', '')}"
+    env["TMPDIR"] = str(tmp_path)
+    env["MODSERVE_LOG"] = str(container_log)
+    env["LLAMA_API_KEY"] = "endpoint-secret"
+    env["HF_TOKEN"] = "hf-secret-token"
+    env["CONTAINER_API_KEY"] = "container-secret"
+    result = subprocess.run(
+        ["/bin/sh", str(script_path)], env=env, cwd=tmp_path,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    text = container_log.read_text()
+    assert "MODSERVE_TUNNEL=https://fast-blue-cat.trycloudflare.com" in text
+    assert "CUDA out of memory" in text
+    assert "***" in text
+    combined = text + result.stdout + result.stderr
+    for secret in ("endpoint-secret", "hf-secret-token", "container-secret"):
+        assert secret not in combined
+    assert "MODSERVE_TUNNEL=https://fast-blue-cat.trycloudflare.com" in result.stdout

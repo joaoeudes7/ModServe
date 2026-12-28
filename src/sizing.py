@@ -64,7 +64,7 @@ def _finite_number(value: Any) -> float | None:
 
 
 def tier_cost(tier: dict[str, Any]) -> float:
-    """Comparable hourly cost: USD (Modal), compute units (Colab), 0 for free tiers; inf = unknown price."""
+    """Comparable hourly cost: USD (Modal/RunPod/Vast.ai), compute units (Colab), 0 for free tiers; inf = unknown price."""
     usd = tier.get("cost_per_hour")
     if usd is not None:
         number = _finite_number(usd)
@@ -74,6 +74,12 @@ def tier_cost(tier: dict[str, Any]) -> float:
         number = _finite_number(cu)
         return number if number is not None and number >= 0 else float("inf")
     return float("inf")
+
+
+def tier_hourly_cost(tier: dict[str, Any]) -> float | None:
+    """Hourly rate of a tier, or None when the price is unknown (never infinity)."""
+    cost = tier_cost(tier)
+    return cost if math.isfinite(cost) else None
 
 
 def tier_price(tier: dict[str, Any]) -> str:
