@@ -6,10 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef]
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable

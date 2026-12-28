@@ -2,13 +2,12 @@
 name = "modserve"
 version = "0.1.0"
 description = "Deploy any Hugging Face model as a private OpenAI-compatible API on the compute provider of your choice"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "modal>=1.0",
     "rich>=13.0",
     "huggingface-hub>=0.20",
     "packaging>=22",
-    "tomli>=2.0; python_version < '3.11'",
 ]
 authors = [
     {name = "ModServe"},

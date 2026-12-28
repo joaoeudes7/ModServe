@@ -895,6 +895,9 @@ def test_provider_switch_resets_machine_and_row_gpu(monkeypatch, tmp_path):
     monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
     monkeypatch.setattr("src.tui.app.ModserveApp.action_load_trending", lambda self, silent=False: None)
 
+    # A provider whose CLI is missing here would open the login screen, which swallows the toggle.
+    monkeypatch.setattr("src.tui.app.ModserveApp._check_provider_ready", lambda self, name: None)
+
     async def run():
         app = ModserveApp()
         async with app.run_test(size=(120, 30)) as pilot:
@@ -1295,3 +1298,23 @@ def test_outdated_cli_is_marked_on_connect_and_updated_only_on_keypress(monkeypa
             assert app._cli_updates == {}
 
     asyncio.run(_run())
+
+
+def test_saving_settings_keeps_exact_min_likes_and_downloads(monkeypatch, tmp_path):
+    from src.tui.app import ModserveApp, SettingsScreen
+    from src.tui.state import get_min_downloads, get_min_likes, save_fetch_settings
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    monkeypatch.setattr("src.tui.app.ModserveApp.action_load_trending", lambda self, silent=False: None)
+    save_fetch_settings(min_likes=1250, min_downloads=10_480)
+
+    async def run():
+        app = ModserveApp()
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.push_screen(SettingsScreen("modal"))
+            await pilot.pause(0.1)
+            app.screen.action_save()
+            await pilot.pause(0.1)
+
+    asyncio.run(run())
+    assert (get_min_likes(), get_min_downloads()) == (1250, 10_480)
