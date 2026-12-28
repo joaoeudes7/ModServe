@@ -374,6 +374,31 @@ def price_problem_for(
     return ""
 
 
+def provider_selection_tiers(
+    provider_name: str,
+    max_price: str = "",
+    *,
+    only_available: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Tiers a run may select on `provider_name`: the provider's ceiling/availability rule when it has one."""
+    provider = PROVIDERS[provider_name]
+    method = getattr(provider, "selection_tiers", None)
+    if callable(method):
+        return method(max_price, only_available=only_available)
+    return provider.info.gpu_tiers
+
+
+def auto_gpu_order(provider_name: str, tiers: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """Automatic GPU choice order: price first for marketplaces, smallest/cheapest rank first otherwise."""
+    from src.sizing import sorted_tiers, tier_cost
+
+    ordered = sorted_tiers(tiers, include_cpu=False)
+    provider = PROVIDERS.get(provider_name)
+    if provider is not None and provider.info.cheapest_gpu:
+        return sorted(ordered, key=lambda nt: (tier_cost(nt[1]), nt[1]["rank"]))
+    return ordered
+
+
 def min_cuda_for_image(image: str) -> str:
     """CUDA runtime the Docker image needs; upstream server-cuda needs 12.1, newer TurboQuant 12.8."""
     return "12.8" if image == TURBO_CUDA_NEWER_IMAGE else "12.1"
@@ -419,7 +444,7 @@ class CostEstimate:
 
 
 def default_cost_estimate(provider: Any, gpu_tier: str, timeout_secs: int) -> CostEstimate:
-    """Generic estimate from `info.gpu_tiers` (Modal/Colab/Kaggle/old providers); keeps hourly-rate display."""
+    """Generic estimate from `info.gpu_tiers` (providers without their own estimate_cost); keeps hourly-rate display."""
     info = provider.info
     tier = info.gpu_tiers.get(gpu_tier, {})
     hours = max(0, int(timeout_secs)) / 3600.0
@@ -933,6 +958,32 @@ def fallback_gpu_candidates(
     return tuple(out)
 
 
+def snapshot_provider(provider: Any) -> Any:
+    """Private provider copy with its own catalog, safe to call off the UI thread."""
+    clone = copy.copy(provider)
+    clone.info = copy.copy(provider.info)
+    object.__setattr__(clone.info, "gpu_tiers", copy.deepcopy(provider.info.gpu_tiers))
+    return clone
+
+
+def refresh_catalog_snapshot(provider: Any) -> Any | None:
+    """Run refresh_catalog on a private copy (None when unsupported); publish it with apply_provider_snapshot."""
+    refresh = getattr(provider, "refresh_catalog", None)
+    if not callable(refresh):
+        return None
+    clone = snapshot_provider(provider)
+    getattr(clone, "refresh_catalog")()
+    return clone
+
+
+def apply_provider_snapshot(provider: Any, clone: Any) -> None:
+    """Publish a worker's refreshed catalog in one swap: the live tier map is never cleared/refilled in place."""
+    object.__setattr__(provider.info, "gpu_tiers", clone.info.gpu_tiers)
+    for attr in ("_catalog_loaded_at", "_catalog_loaded", "_tier_offers"):
+        if hasattr(clone, attr):
+            setattr(provider, attr, copy.copy(getattr(clone, attr)))
+
+
 __all__ = [
     "DEFAULT_CONFIG_PATH",
     "GPU_FALLBACK_ENV_VAR",
@@ -942,6 +993,8 @@ __all__ = [
     "CostEstimate",
     "Provider",
     "ProviderInfo",
+    "apply_provider_snapshot",
+    "auto_gpu_order",
     "configured_gpu_fallback",
     "configured_max_price",
     "default_cost_estimate",
@@ -953,7 +1006,10 @@ __all__ = [
     "normalize_llm_gpu",
     "price_problem_for",
     "provider_cost_estimate",
+    "provider_selection_tiers",
+    "refresh_catalog_snapshot",
     "selection_tiers_for",
+    "snapshot_provider",
     "fallback_gpu_candidates",
     "format_gpu_fallback",
     "get_config_dir",

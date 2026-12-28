@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from . import (
@@ -43,6 +44,11 @@ CREATE_RECOVERY_SECONDS = 20
 CREATE_ATTEMPTS = 3
 CATALOG_TTL_SECONDS = 60
 DEFAULT_TIMEOUT_SECS = 14400
+CAPACITY_POLL_SECONDS = 10
+RATE_LIMIT_RETRIES = 5
+# stopAt stops (does not terminate) the Pod, and the in-Pod watchdog only starts
+# after the container starts (scheduling/image pull). Keep stopAt well after it.
+STOP_AT_MARGIN_SECONDS = 30 * 60
 # Container disk while running: $0.10/GB/month, billed per second (https://docs.runpod.io/pods/pricing).
 STORAGE_USD_PER_GB_MONTH = 0.10
 HOURS_PER_MONTH = 730
@@ -154,6 +160,25 @@ def _error_message(exc: urllib.error.HTTPError, body: str, *secrets_: str) -> st
     return _scrub(f"RunPod API {exc.code}: {detail}", *secrets_)
 
 
+def _retry_after_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
+    headers = getattr(exc, "headers", None)
+    raw = ""
+    if headers:
+        raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(raw)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return float(2 ** attempt)
+
+
 def _request(
     method: str,
     path: str,
@@ -176,22 +201,30 @@ def _request(
         req_headers["Content-Type"] = "application/json"
     if headers:
         req_headers.update(headers)
-    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     sensitive = (key, *scrub)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            raw = response.read()
-            status = int(getattr(response, "status", 200))
-    except urllib.error.HTTPError as exc:
-        body = ""
+    attempt = 0
+    while True:
+        request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
-            body = exc.read().decode("utf-8", "replace")
-        except Exception:
-            pass
-        raise RunPodError(_error_message(exc, body, *sensitive), status=exc.code) from None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise RunPodError(_scrub(f"RunPod API request failed: {reason}", *sensitive), status=None) from None
+            with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+                raw = response.read()
+                status = int(getattr(response, "status", 200))
+            break
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            if exc.code == 429 and attempt < RATE_LIMIT_RETRIES:
+                delay = _retry_after_seconds(exc, attempt)
+                attempt += 1
+                time.sleep(delay)
+                continue
+            raise RunPodError(_error_message(exc, body, *sensitive), status=exc.code) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RunPodError(_scrub(f"RunPod API request failed: {reason}", *sensitive), status=None) from None
     if not raw:
         return None
     try:
@@ -284,22 +317,35 @@ def proxy_url(pod_id: str, port: int) -> str:
 def watchdog_script(timeout_secs: int) -> str:
     """In-Pod watchdog: deletes the Pod after --timeout.
 
-    The API path uses the Pod-scoped key Runpod injects (curl is in the llama.cpp
-    server image; runpodctl only when the image provides it). The final fallback
-    kills PID 1 so `restarts.terminateOnExit` deletes the Pod without any tool,
-    key scope or network access. Delete calls have bounded timeouts so a wedged
-    network cannot keep the watcher alive.
+    The PID 1 shell runs the server as a child, so the watchdog can kill the
+    child and let PID 1 exit; `restarts.terminateOnExit` then deletes the Pod
+    even when no delete tool, key scope or network access works (signals to
+    PID 1 with default handlers are ignored inside the container). Delete
+    calls have bounded timeouts so a wedged network cannot keep the watcher
+    alive.
     """
     seconds = max(1, int(timeout_secs))
     return (
-        f"( sleep {seconds}; "
-        'if command -v runpodctl >/dev/null 2>&1 && [ -n "$RUNPOD_POD_ID" ]; then '
-        'timeout 15 runpodctl pod delete "$RUNPOD_POD_ID" >/dev/null 2>&1 || true; fi; '
-        'if command -v curl >/dev/null 2>&1 && [ -n "$RUNPOD_API_KEY" ] && [ -n "$RUNPOD_POD_ID" ]; then '
-        'curl -fsS --connect-timeout 5 --max-time 15 -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" '
-        '"https://api.runpod.io/v2/pods/$RUNPOD_POD_ID" >/dev/null 2>&1 || true; fi; '
-        'kill -TERM 1 2>/dev/null || true; sleep 5; kill -KILL 1 2>/dev/null || true ) & '
-        'exec "$@"'
+        '"$@" &\n'
+        'server_pid=$!\n'
+        '(\n'
+        f'  sleep {seconds}\n'
+        '  if command -v runpodctl >/dev/null 2>&1 && [ -n "$RUNPOD_POD_ID" ]; then\n'
+        '    timeout 15 runpodctl pod delete "$RUNPOD_POD_ID" >/dev/null 2>&1 || true\n'
+        '  fi\n'
+        '  if command -v curl >/dev/null 2>&1 && [ -n "$RUNPOD_API_KEY" ] && [ -n "$RUNPOD_POD_ID" ]; then\n'
+        '    curl -fsS --connect-timeout 5 --max-time 15 -X DELETE -H "Authorization: Bearer $RUNPOD_API_KEY" '
+        '"https://api.runpod.io/v2/pods/$RUNPOD_POD_ID" >/dev/null 2>&1 || true\n'
+        '  fi\n'
+        '  kill -TERM "$server_pid" 2>/dev/null || true\n'
+        '  sleep 5\n'
+        '  kill -KILL "$server_pid" 2>/dev/null || true\n'
+        ') &\n'
+        'watchdog_pid=$!\n'
+        'wait "$server_pid"\n'
+        'status=$?\n'
+        'kill "$watchdog_pid" 2>/dev/null || true\n'
+        'exit "$status"\n'
     )
 
 
@@ -830,6 +876,7 @@ class RunPodProvider:
         health_path = get_engine().health_path
         disk_gb = self._disk_gb()
         timeout_secs = int(getattr(config, "timeout_secs", DEFAULT_TIMEOUT_SECS) or DEFAULT_TIMEOUT_SECS)
+        capacity_wait = max(0, int(getattr(config, "capacity_wait", 0) or 0))
         port = int(getattr(config, "port", DEFAULT_PROXY_PORT) or DEFAULT_PROXY_PORT)
         sid = str(getattr(config, "sid", "current") or "current")
         max_price = str(getattr(config, "max_price", "") or "")
@@ -880,65 +927,93 @@ class RunPodProvider:
 
         try:
             last_exc: RunPodError | None = None
-            for index, tier in enumerate(tiers):
-                if stop_signal[0]:
-                    raise _Stopped(stop_signal[0])
-                try:
-                    canonical = normalise_gpu(tier)
-                except ValueError as exc:
-                    last_exc = RunPodError(str(exc))
-                    if index + 1 < len(tiers):
-                        continue
-                    raise last_exc from None
-                problem = self.price_problem(canonical, max_price)
-                if problem:
-                    last_exc = RunPodError(problem)
-                    if index + 1 < len(tiers):
-                        print(f"  Skipping {canonical}: {problem}", flush=True)
-                        continue
-                    raise last_exc
-                limit = self.max_price_limit(float(MACHINE_SPECS[canonical].vram_gb), max_price)
-                gpu_id = GPU_IDS[canonical]
-                pod_name = _pod_name(sid, canonical)
-                created_at = time.time()
-                deadline = created_at + timeout_secs
-                stop_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_secs + 60)
-                payload = build_pod_request(
-                    config, image=image, serve_cmd=serve_cmd, gpu_id=gpu_id,
-                    pod_name=pod_name, stop_at=stop_at, disk_gb=disk_gb,
-                )
-                if stop_signal[0]:
-                    raise _Stopped(stop_signal[0])
-                try:
-                    pod = _create_pod_with_recovery(key, payload, pod_name)
-                except RunPodError as exc:
+            capacity_deadline = time.time() + capacity_wait
+            waiting_notice = False
+            pod: dict[str, Any] | None = None
+            while pod is None:
+                capacity_exc: RunPodError | None = None
+                for index, tier in enumerate(tiers):
                     if stop_signal[0]:
-                        print(f"  RunPod error: {_scrub(str(exc), *secrets_to_scrub)}", flush=True)
-                        raise _Stopped(stop_signal[0]) from None
-                    last_exc = exc
-                    can_fallback = index + 1 < len(tiers) and exc.status in (400, 403)
-                    if can_fallback:
-                        print(
-                            f"  RunPod could not place {canonical} "
-                            f"({_scrub(str(exc), *secrets_to_scrub)}); trying {tiers[index + 1]}...",
-                            flush=True,
-                        )
-                        continue
-                    raise
-                pod_id = str(pod.get("id") or "")
-                if not pod_id:
-                    raise RunPodError("RunPod create response has no pod id")
-                actual_cost = _valid_price(pod.get("cost"))
-                if actual_cost is None:
-                    raise RunPodError(f"Created Pod {pod_id} has an unknown hourly cost; deleting it.")
-                if actual_cost > limit + 1e-9:
-                    raise RunPodError(
-                        f"Created Pod {pod_id} costs ${actual_cost:.2f}/h, above the max hourly price "
-                        f"${limit:.2f}; deleting it."
+                        raise _Stopped(stop_signal[0])
+                    try:
+                        canonical = normalise_gpu(tier)
+                    except ValueError as exc:
+                        last_exc = RunPodError(str(exc))
+                        if index + 1 < len(tiers):
+                            continue
+                        raise last_exc from None
+                    problem = self.price_problem(canonical, max_price)
+                    if problem:
+                        last_exc = RunPodError(problem)
+                        if index + 1 < len(tiers):
+                            print(f"  Skipping {canonical}: {problem}", flush=True)
+                            continue
+                        raise last_exc
+                    limit = self.max_price_limit(float(MACHINE_SPECS[canonical].vram_gb), max_price)
+                    gpu_id = GPU_IDS[canonical]
+                    pod_name = _pod_name(sid, canonical)
+                    created_at = time.time()
+                    deadline = created_at + timeout_secs
+                    stop_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=timeout_secs + STOP_AT_MARGIN_SECONDS
                     )
-                active_tier = canonical
-                active_rate = actual_cost
-                break
+                    payload = build_pod_request(
+                        config, image=image, serve_cmd=serve_cmd, gpu_id=gpu_id,
+                        pod_name=pod_name, stop_at=stop_at, disk_gb=disk_gb,
+                    )
+                    if stop_signal[0]:
+                        raise _Stopped(stop_signal[0])
+                    creating[0] = True
+                    try:
+                        pod = _create_pod_with_recovery(key, payload, pod_name)
+                    except RunPodError as exc:
+                        creating[0] = False
+                        if stop_signal[0]:
+                            print(f"  RunPod error: {_scrub(str(exc), *secrets_to_scrub)}", flush=True)
+                            raise _Stopped(stop_signal[0]) from None
+                        last_exc = exc
+                        if exc.status in (400, 403):
+                            if index + 1 < len(tiers):
+                                print(
+                                    f"  RunPod could not place {canonical} "
+                                    f"({_scrub(str(exc), *secrets_to_scrub)}); trying {tiers[index + 1]}...",
+                                    flush=True,
+                                )
+                                continue
+                            capacity_exc = exc
+                            break
+                        raise
+                    pod_id = str(pod.get("id") or "")
+                    if not pod_id:
+                        raise RunPodError("RunPod create response has no pod id")
+                    actual_cost = _valid_price(pod.get("cost"))
+                    if actual_cost is None:
+                        raise RunPodError(f"Created Pod {pod_id} has an unknown hourly cost; deleting it.")
+                    if actual_cost > limit + 1e-9:
+                        raise RunPodError(
+                            f"Created Pod {pod_id} costs ${actual_cost:.2f}/h, above the max hourly price "
+                            f"${limit:.2f}; deleting it."
+                        )
+                    active_tier = canonical
+                    active_rate = actual_cost
+                    break
+                if pod is not None:
+                    break
+                if stop_signal[0]:
+                    raise _Stopped(stop_signal[0])
+                now = time.time()
+                if capacity_exc is None or now >= capacity_deadline:
+                    raise capacity_exc or last_exc or RunPodError("Pod creation failed")
+                if not waiting_notice:
+                    print(f"  No RunPod capacity right now; retrying for up to {capacity_wait}s...", flush=True)
+                    waiting_notice = True
+                remaining = max(0.0, capacity_deadline - now)
+                creating[0] = False
+                time.sleep(min(CAPACITY_POLL_SECONDS, remaining))
+                if stop_signal[0]:
+                    raise _Stopped(stop_signal[0])
+                if time.time() >= capacity_deadline:
+                    raise capacity_exc
             if not pod_id:
                 raise last_exc or RunPodError("Pod creation failed")
             creating[0] = False

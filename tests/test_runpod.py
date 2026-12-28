@@ -5,6 +5,8 @@ import io
 import json
 import os
 import signal
+import subprocess
+import sys
 import urllib.error
 import webbrowser
 from types import SimpleNamespace
@@ -58,9 +60,9 @@ class _Transport:
         return result
 
 
-def _http_error(request, code: int, detail: str):
+def _http_error(request, code: int, detail: str, headers=None):
     body = json.dumps({"title": "Error", "status": code, "detail": detail}).encode()
-    return urllib.error.HTTPError(request.full_url, code, "err", {}, io.BytesIO(body))
+    return urllib.error.HTTPError(request.full_url, code, "err", headers or {}, io.BytesIO(body))
 
 
 def _config(**overrides):
@@ -141,6 +143,40 @@ def test_request_auth_header_and_error_does_not_leak_key(monkeypatch):
     assert caught.value.status == 401
     assert "invalid key" in str(caught.value)
     assert key not in str(caught.value)
+
+
+def test_request_429_honors_retry_after_and_retries(monkeypatch):
+    key = _use_key(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(runpod.time, "sleep", lambda seconds: sleeps.append(seconds))
+    attempts = []
+
+    def route(req):
+        attempts.append(req)
+        if len(attempts) == 1:
+            return _http_error(req, 429, "rate limit exceeded", {"Retry-After": "2"})
+        return _Response({"pods": [], "pagination": {"hasNextPage": False, "nextCursor": None}})
+
+    transport = _Transport({("GET", "/v2/pods"): route})
+    monkeypatch.setattr(runpod.urllib.request, "urlopen", transport)
+    assert runpod.list_pods(key) == []
+    assert len(attempts) == 2
+    assert sleeps == [2.0]
+
+
+def test_request_429_gives_up_after_retry_cap(monkeypatch):
+    key = _use_key(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(runpod.time, "sleep", lambda seconds: sleeps.append(seconds))
+    transport = _Transport({
+        ("GET", "/v2/pods"): lambda req: _http_error(req, 429, "slow down"),
+    })
+    monkeypatch.setattr(runpod.urllib.request, "urlopen", transport)
+    with pytest.raises(RunPodError) as caught:
+        runpod.list_pods(key)
+    assert caught.value.status == 429
+    assert len(transport.calls) == runpod.RATE_LIMIT_RETRIES + 1
+    assert sleeps == [float(2 ** i) for i in range(runpod.RATE_LIMIT_RETRIES)]
 
 
 def test_create_error_scrubs_endpoint_key_and_hf_token(monkeypatch):
@@ -316,13 +352,9 @@ def test_pod_request_security_and_fields(monkeypatch, tmp_path):
     assert payload["restarts"] == {"policy": "NEVER", "terminateOnExit": True}
     assert payload["stopAt"].endswith("Z")
     assert payload["entrypoint"][:2] == ["/bin/sh", "-c"]
-    script = payload["entrypoint"][2]
-    assert "sleep 7200" in script and "RUNPOD_POD_ID" in script and "RUNPOD_API_KEY" in script
-    assert "--connect-timeout 5" in script and "--max-time 15" in script
-    assert "timeout 15 runpodctl" in script
-    assert "endpoint-secret" not in script and "endpoint-secret" not in json.dumps(payload["cmd"])
+    assert "endpoint-secret" not in json.dumps(payload["cmd"])
     assert "endpoint-secret" not in json.dumps(payload["entrypoint"])
-    assert "hf-secret" not in script and "hf-secret" not in json.dumps(payload["cmd"])
+    assert "hf-secret" not in json.dumps(payload["cmd"])
     assert payload["cmd"] == cmd
     assert "LLAMA_API_KEY" in payload["env"]
 
@@ -339,6 +371,77 @@ def test_pod_request_security_and_fields(monkeypatch, tmp_path):
             _config(api_key=""), image="i", serve_cmd=cmd, gpu_id="g",
             pod_name="n", stop_at=stop_at,
         )
+
+
+def test_watchdog_script_deletes_then_kills_server_child(tmp_path):
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    log = tmp_path / "stub.log"
+    marker = tmp_path / "server-started"
+    stubs = {
+        "sleep": (
+            '#!/bin/sh\n'
+            'printf "sleep %s\\n" "$*" >> "$STUB_LOG"\n'
+            'waited=0\n'
+            'while [ ! -e "$WAIT_FOR_FILE" ] && [ "$waited" -lt 100 ]; do\n'
+            '  /bin/sleep 0.05\n'
+            '  waited=$((waited + 1))\n'
+            'done\n'
+        ),
+        "runpodctl": (
+            '#!/bin/sh\n'
+            'printf "runpodctl %s\\n" "$*" >> "$STUB_LOG"\n'
+            'exit 1\n'
+        ),
+        "timeout": (
+            '#!/bin/sh\n'
+            'shift\n'
+            'exec "$@"\n'
+        ),
+        "curl": (
+            '#!/bin/sh\n'
+            'printf "curl %s\\n" "$*" >> "$STUB_LOG"\n'
+            'exit 1\n'
+        ),
+    }
+    for name, body in stubs.items():
+        path = stub_bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+        "RUNPOD_POD_ID": "pod-abc",
+        "RUNPOD_API_KEY": "rp-secret",
+        "STUB_LOG": str(log),
+        "WAIT_FOR_FILE": str(marker),
+    }
+    server_code = (
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text('started')\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.run(
+        [
+            "/bin/sh", "-c", runpod.watchdog_script(7200), "sh",
+            sys.executable, "-c", server_code, str(marker),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert marker.read_text() == "started"
+    assert proc.returncode != 0
+    logged = log.read_text()
+    assert "sleep 7200" in logged
+    assert "runpodctl pod delete pod-abc" in logged
+    assert "https://api.runpod.io/v2/pods/pod-abc" in logged
+    assert "Bearer rp-secret" in logged
+    assert "--connect-timeout 5" in logged and "--max-time 15" in logged
 
 
 def test_pod_request_omits_hf_token_when_not_needed(monkeypatch):
@@ -461,6 +564,7 @@ def test_lost_create_not_found_raises_with_check_instruction(monkeypatch):
         runpod._create_pod_with_recovery("rp-secret-key", {"name": "n"}, "n")
     message = str(caught.value)
     assert "modserve ps" in message and "check" in message.lower()
+    assert "modserve cancel --provider runpod --session n" in message
     assert sum(1 for c in transport.calls if c[0] == "POST") == runpod.CREATE_ATTEMPTS
 
 
@@ -587,18 +691,32 @@ def test_run_signal_during_create_deletes_after_create(monkeypatch):
 
 
 def test_signal_during_lost_create_recovery_prints_pod_name_and_cancel(monkeypatch, capsys):
-    provider, _key, created, deleted = _run_pod_setup(monkeypatch)
+    provider, _key, created, deleted = _run_pod_setup(monkeypatch, patch_create=False)
     name = "modserve-s1-RTX-4090-abc123"
+    monkeypatch.setattr(runpod, "_pod_name", lambda sid, tier: name)
+    now = [0.0]
 
-    def interrupted_recovery(*args, **kwargs):
-        os.kill(os.getpid(), signal.SIGTERM)
-        raise RunPodError(
-            f"RunPod did not confirm whether Pod '{name}' was created; "
-            f"check `modserve ps --provider runpod` and delete it with "
-            f"`modserve cancel --provider runpod --session {name}` if it exists."
-        )
+    def tick():
+        now[0] += 3.0
+        return now[0]
 
-    monkeypatch.setattr(runpod, "_create_pod_with_recovery", interrupted_recovery)
+    monkeypatch.setattr(runpod.time, "time", tick)
+    monkeypatch.setattr(runpod.time, "sleep", lambda s: None)
+    signaled = [False]
+
+    def post(req):
+        if not signaled[0]:
+            signaled[0] = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return urllib.error.URLError("response lost")
+
+    transport = _Transport({
+        ("POST", "/v2/pods"): post,
+        ("GET", "/v2/pods"): lambda req: _Response({
+            "pods": [], "pagination": {"hasNextPage": False, "nextCursor": None},
+        }),
+    })
+    monkeypatch.setattr(runpod.urllib.request, "urlopen", transport)
     code = provider.run(_config(timeout_secs=10))
     assert code == 143
     out = capsys.readouterr().out
@@ -655,6 +773,111 @@ def test_run_falls_back_to_next_fitting_tier_on_no_capacity(monkeypatch):
     assert code == 0
     assert [p["gpu"]["id"] for p in calls] == ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5090"]
     assert deleted == ["pod-2"]
+
+
+def test_run_sets_stop_at_well_after_watchdog_timeout(monkeypatch):
+    provider, _key, created, deleted = _run_pod_setup(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(runpod.time, "time", lambda: now[0])
+    monkeypatch.setattr(runpod.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    before = runpod.datetime.now(runpod.timezone.utc)
+    assert provider.run(_config(timeout_secs=1)) == 0
+    after = runpod.datetime.now(runpod.timezone.utc)
+    stop_at = runpod.datetime.strptime(created[0]["stopAt"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=runpod.timezone.utc
+    )
+    assert stop_at >= before + runpod.timedelta(seconds=runpod.STOP_AT_MARGIN_SECONDS)
+    assert stop_at <= after + runpod.timedelta(seconds=1 + runpod.STOP_AT_MARGIN_SECONDS)
+    assert deleted == ["pod-1"]
+
+
+def test_run_retries_candidate_tiers_until_capacity_wait_elapses(monkeypatch, capsys):
+    provider, _key, _created, deleted = _run_pod_setup(monkeypatch)
+    now = [1000.0]
+    sleeps = []
+    monkeypatch.setattr(runpod.time, "time", lambda: now[0])
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(runpod.time, "sleep", fake_sleep)
+    calls = []
+
+    def flaky_create(k, payload, idempotency_key=""):
+        calls.append(payload["gpu"]["id"])
+        if len(calls) < 5:
+            raise RunPodError("no capacity", status=400)
+        return {"id": "pod-2", "name": payload["name"], "cost": 0.44}
+
+    monkeypatch.setattr(runpod, "create_pod", flaky_create)
+    code = provider.run(_config(
+        timeout_secs=1, capacity_wait=25,
+        gpu_tier="RTX 4090", fallback_gpus=("RTX 5090",),
+    ))
+    assert code == 0
+    assert calls == [
+        "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5090",
+        "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5090",
+        "NVIDIA GeForce RTX 4090",
+    ]
+    assert sleeps == [runpod.CAPACITY_POLL_SECONDS, runpod.CAPACITY_POLL_SECONDS, 1.0]
+    assert deleted == ["pod-2"]
+    assert "No RunPod capacity right now" in capsys.readouterr().out
+
+
+def test_run_stops_capacity_retries_when_wait_elapses(monkeypatch, capsys):
+    provider, _key, _created, deleted = _run_pod_setup(monkeypatch)
+    now = [1000.0]
+    sleeps = []
+    monkeypatch.setattr(runpod.time, "time", lambda: now[0])
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(runpod.time, "sleep", fake_sleep)
+    calls = []
+
+    def no_capacity(k, payload, idempotency_key=""):
+        calls.append(payload["gpu"]["id"])
+        raise RunPodError("no capacity", status=400)
+
+    monkeypatch.setattr(runpod, "create_pod", no_capacity)
+    code = provider.run(_config(
+        timeout_secs=1, capacity_wait=15,
+        gpu_tier="RTX 4090", fallback_gpus=("RTX 5090",),
+    ))
+    assert code == 1
+    assert len(calls) == 4
+    assert sleeps == [10.0, 5.0]
+    assert not deleted
+    assert "no capacity" in capsys.readouterr().out
+
+
+def test_signal_during_capacity_wait_stops_retrying(monkeypatch):
+    provider, _key, _created, deleted = _run_pod_setup(monkeypatch)
+    calls = []
+    slept = []
+
+    def no_capacity(k, payload, idempotency_key=""):
+        calls.append(payload["gpu"]["id"])
+        raise RunPodError("no capacity", status=400)
+
+    def sleep_with_signal(seconds):
+        slept.append(seconds)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runpod, "create_pod", no_capacity)
+    monkeypatch.setattr(runpod.time, "sleep", sleep_with_signal)
+    code = provider.run(_config(
+        timeout_secs=1, capacity_wait=600,
+        gpu_tier="RTX 4090", fallback_gpus=("RTX 5090",),
+    ))
+    assert code == 143
+    assert len(calls) == 2
+    assert slept and slept[0] <= runpod.CAPACITY_POLL_SECONDS
+    assert not deleted
 
 
 def test_run_requires_endpoint_key_and_no_keep_alive(monkeypatch):

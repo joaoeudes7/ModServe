@@ -1369,3 +1369,68 @@ def test_saving_settings_keeps_exact_min_likes_and_downloads(monkeypatch, tmp_pa
 
     asyncio.run(run())
     assert (get_min_likes(), get_min_downloads()) == (1250, 10_480)
+
+
+def test_api_key_screen_refreshes_statuses_and_balances_after_save(monkeypatch, tmp_path) -> None:
+    from textual.widgets import Input
+
+    from src.providers import load_provider_config
+    from src.tui.app import ApiKeyScreen, ModserveApp
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    calls: list[str] = []
+    monkeypatch.setattr(ModserveApp, "action_load_trending", lambda self, silent=False: None)
+    monkeypatch.setattr(ModserveApp, "refresh_balances", lambda self, **kw: calls.append("refresh"))
+
+    async def _run() -> None:
+        app = ModserveApp()
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause(0.05)
+            calls.clear()
+            app.push_screen(ApiKeyScreen("runpod"))
+            await pilot.pause()
+            inp = app.screen.query_one("#api-key", Input)
+            inp.value = "rp-key"
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+            calls.append("after")
+
+    asyncio.run(_run())
+    assert load_provider_config("runpod")["api_key"] == "rp-key"
+    assert calls[0] == "refresh" and "after" in calls
+
+
+def test_confirm_provider_switch_respects_max_price_ceiling(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import src.tui.app as tui
+    from src.providers import PROVIDERS
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    monkeypatch.setattr(tui, "get_all_provider_statuses", lambda: [
+        SimpleNamespace(name="modal", ready=True), SimpleNamespace(name="runpod", ready=True),
+    ])
+    provider = PROVIDERS["runpod"]
+    saved = {k: dict(v) for k, v in provider.info.gpu_tiers.items()}
+    try:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update({
+            "RTX 4090": {"vram": 24, "rank": 4, "cost_per_hour": 0.90, "available": True},
+            "RTX 5090": {"vram": 32, "rank": 5, "cost_per_hour": 0.50, "available": True},
+            "A100-80GB": {"vram": 80, "rank": 5, "cost_per_hour": 2.50, "available": True},
+        })
+        preset = {"model_id": "org/m-8B-GGUF", "params_b": 8.0, "gpu": "A100", "timeout": "4h", "cache": "q8_0"}
+
+        async def _run() -> dict:
+            app = _Host(tui.ConfirmScreen("modal", preset, check_arch=False))
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                app.screen._change_provider(1)
+                await pilot.pause()
+                return dict(preset)
+
+        final = asyncio.run(_run())
+        assert final["provider"] == "runpod" and final["gpu"] == "RTX 5090"
+    finally:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update(saved)

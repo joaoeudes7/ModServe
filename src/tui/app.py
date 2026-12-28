@@ -38,6 +38,7 @@ from src.providers import (
     DEFAULT_DOCKER_IMAGE,
     GPU_FALLBACK_ENV_VAR,
     PROVIDERS,
+    apply_provider_snapshot,
     coerce_cache_type,
     configured_gpu_fallback,
     engine_for_image,
@@ -49,6 +50,8 @@ from src.providers import (
     gpu_fallback_choices,
     parse_ctx_size,
     parse_gpu_fallback,
+    provider_selection_tiers,
+    refresh_catalog_snapshot,
     resolve_docker_image,
     resolve_gpu_fallback_setting,
 )
@@ -976,6 +979,11 @@ class ApiKeyScreen(Screen[None]):
             save_provider_config(self.provider_name, cfg)
         self.notify(f"{self.provider_name} connected." if key else f"{self.provider_name}: key unchanged.")
         self.app.pop_screen()
+        if key:
+            self.app.refresh_balances()  # type: ignore[attr-defined]
+            self.app._render_view()  # type: ignore[attr-defined]
+            if isinstance(self.app.screen, LoginScreen):
+                self.app.screen._refresh_status()
 
 
 _HF_OPTION_ID = "huggingface"
@@ -1631,6 +1639,10 @@ class ConfirmScreen(ModalScreen[bool]):
             self.notify("Only one provider is connected (press c on the list to connect another).", severity="warning")
             return
         new = names[(names.index(self.provider) + step) % len(names)]
+        allowed = provider_selection_tiers(new, only_available=False)
+        if not allowed:
+            self.notify(f"No {PROVIDERS[new].info.display_name} GPU fits the max hourly price.", severity="warning")
+            return
         engine = get_active_engine()
         self.provider = new
         self.preset["provider"] = new
@@ -1638,7 +1650,7 @@ class ConfirmScreen(ModalScreen[bool]):
         self.preset["gpu"] = effective_machine(
             new, self.preset, ctx, need_fn=lambda g: need_on(self.preset, new, g, ctx, engine.name, bool(engine.kv_cache_types))[0],
         )
-        if self.preset["gpu"] not in PROVIDERS[new].info.gpu_tiers:  # no machine fits: take the provider's largest
+        if self.preset["gpu"] not in allowed:  # no machine fits: take the provider's largest allowed
             choices = machine_choices(new)
             self.preset["gpu"] = choices[-1] if choices else self.preset["gpu"]
         self._fit_context()
@@ -1696,6 +1708,12 @@ class ConfirmScreen(ModalScreen[bool]):
         need, cache = self._need(ctx)
         fit_cache = cache if cache != "—" else DEFAULT_PRESET_CACHE
         warn = ""
+        allowed = provider_selection_tiers(self.provider, only_available=False)
+        if gpu in PROVIDERS[self.provider].info.gpu_tiers and gpu not in allowed:
+            problem_fn = getattr(PROVIDERS[self.provider], "price_problem", None)
+            problem = problem_fn(gpu) if callable(problem_fn) else ""
+            price_msg = problem or f"{gpu} is above the max hourly price."
+            warn += f"\n  [#d4574c]✗ {price_msg}[/]"
         requested = str(p.get("cache") or DEFAULT_PRESET_CACHE)
         if engine.kv_cache_types and requested not in ("auto", "") and coerce_cache_type(requested, image) != requested:
             warn = (
@@ -1772,9 +1790,11 @@ class ConfirmScreen(ModalScreen[bool]):
         if mode == "none":
             return f"\n  [dim]no capacity → fallback disabled (retries {primary} only){suffix}[/]"
         engine = get_active_engine()
-        tiers = PROVIDERS[provider].info.gpu_tiers
+        tiers = provider_selection_tiers(provider, only_available=True)
 
         def _fits(candidate: str) -> bool:
+            if candidate not in tiers:
+                return False
             cand_need, _ = need_on(self.preset, provider, candidate, ctx, engine.name, bool(engine.kv_cache_types))
             return cand_need is None or vram_load(cand_need, tiers[candidate]["vram"]) <= 1.0
 
@@ -2842,6 +2862,13 @@ class ModserveApp(App[None]):
         self._balances.update(balances)
         self._render_view()
 
+    def _apply_refreshed_catalog(self, name: str, clone: Any) -> None:
+        provider = PROVIDERS.get(name)
+        if provider is None or clone is None:
+            return
+        apply_provider_snapshot(provider, clone)
+        self._render_view()
+
     def _check_provider_ready(self, name: str) -> None:
         if self._statuses is None:
             self._refresh_statuses(check_provider=name)
@@ -2856,12 +2883,15 @@ class ModserveApp(App[None]):
             balances: dict[str, dict[str, str]] = {}
             for st in statuses:
                 if st.ready:
-                    refresh = getattr(PROVIDERS.get(st.name), "refresh_catalog", None)
+                    provider = PROVIDERS.get(st.name)
+                    refresh = getattr(provider, "refresh_catalog", None)
                     if callable(refresh):
                         try:
-                            refresh()
+                            clone = refresh_catalog_snapshot(provider)
                         except Exception:
-                            pass
+                            clone = None
+                        if clone is not None:
+                            self._ui(self._apply_refreshed_catalog, st.name, clone)
                     balances[st.name] = fetch_provider_balance(st.name)
             self._ui(self._apply_balances, balances)
 

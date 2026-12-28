@@ -118,8 +118,28 @@ def load_local_sessions() -> dict[str, dict[str, Any]]:
     return {sid: rec for sid, rec in _read().items() if _is_live(rec, now)}
 
 
+def _with_hourly_cost(record: dict[str, Any]) -> dict[str, Any]:
+    """Persist the refreshed catalog rate for marketplace sessions so status-line works in another process."""
+    if "hourly_cost" in record:
+        return record
+    provider_name, gpu = str(record.get("provider") or ""), str(record.get("gpu") or "")
+    if not provider_name or not gpu:
+        return record
+    try:
+        from src.providers import PROVIDERS
+        from src.sizing import tier_hourly_cost
+
+        provider = PROVIDERS.get(provider_name)
+        if provider is None or not callable(getattr(provider, "refresh_catalog", None)):
+            return record
+        rate = tier_hourly_cost(provider.info.gpu_tiers.get(gpu, {}))
+    except Exception:
+        return record
+    return {**record, "hourly_cost": rate} if rate is not None else record
+
+
 def save_local_session(sid: str, record: dict[str, Any]) -> None:
-    entry = {"started_at": time.time(), **record}
+    entry = {"started_at": time.time(), **_with_hourly_cost(record)}
     if entry.get("pid") and "pid_started" not in entry:
         entry["pid_started"] = _pid_started(int(entry["pid"]))
     with _locked():

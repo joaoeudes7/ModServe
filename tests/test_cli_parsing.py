@@ -506,3 +506,34 @@ def test_cmd_up_respects_modserve_provider_and_sets_new_run_args(monkeypatch, tm
     assert run_args.kv_profile == "auto"
     assert run_args.capacity_wait == "3m"
     assert run_args.fallback_gpu == ""
+
+
+def test_cli_help_and_machine_docs_cover_marketplace_providers(monkeypatch, capsys):
+    import pathlib
+    import sys
+
+    import pytest
+
+    import src.cli as cli
+
+    monkeypatch.setattr(sys, "argv", ["modserve", "--help"])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 0
+    out = capsys.readouterr().out
+    assert "RunPod" in out and "Vast.ai" in out
+    monkeypatch.setattr(sys, "argv", ["modserve", "run", "--help"])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 0
+    run_help = capsys.readouterr().out
+    assert "RTX 4090" in run_help
+    assert "Colab/Vast.ai/RunPod" in run_help  # --capacity-wait claim stays accurate after RunPod support
+
+    root = pathlib.Path(cli.__file__).resolve().parent.parent
+    machines = (root / "docs" / "MACHINES.md").read_text(encoding="utf-8")
+    catalog = next(line for line in machines.splitlines() if "MACHINE_SPECS:" in line)
+    for name in ("RTX 4060 Ti", "RTX 3090", "RTX 4090", "RTX 5090", "A30", "RTX A6000", "A40", "L40S"):
+        assert name in catalog
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "(`run` only, Colab/Vast.ai/RunPod)" in readme

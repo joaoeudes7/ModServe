@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -166,7 +167,7 @@ def format_status_line(
     gpu: str,
     remaining_seconds: float,
     total_seconds: float,
-    est_cost: float,
+    est_cost: float | None,
     ctx_size: int,
     agent: str = "",
     alive: bool = True,
@@ -191,7 +192,15 @@ def format_status_line(
         dot = f"{ansi_color}●{_ANSI_RESET}"
 
     ctx_label = (f"{ctx_size // 1024}k" if ctx_size % 1024 == 0 else f"{round(ctx_size / 1000)}k") if ctx_size > 0 else "?"
-    cost = {"usd": f"~${est_cost:.2f}", "cu": f"~{est_cost:.1f} CUs"}.get(cost_unit, "free" if cost_unit == "free" else f"~{est_cost:.2f}")
+    known_cost = est_cost is not None and math.isfinite(est_cost)
+    if cost_unit == "free":
+        cost = "free"
+    elif cost_unit == "cu":
+        cost = f"~{est_cost:.1f} CUs" if known_cost else "cost unknown"
+    elif known_cost:
+        cost = f"~${est_cost:.2f}"
+    else:
+        cost = "cost unknown"
     time_part = "expired" if expired else f"{_format_hm(remaining_seconds)}/{_format_total_h(total_seconds)}"
     parts = [
         f"{dot} {model}",

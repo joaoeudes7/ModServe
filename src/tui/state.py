@@ -27,15 +27,18 @@ from src.providers import (
     DEFAULT_DOCKER_IMAGE,
     PROVIDERS,
     _atomic_write_json,
+    auto_gpu_order,
     get_config_dir,
     get_config_path,
     get_provider_config_path,
     load_config,
     load_default_provider,
     load_provider_config,
+    provider_selection_tiers,
     save_config,
     save_default_provider,
     save_provider_config,
+    snapshot_provider,
 )
 
 TIMEOUT_STEPS = ("30m", "1h", "2h", "4h", "8h", "12h", "24h")
@@ -260,7 +263,9 @@ def resolve_last_launch(
     preset["provider"] = provider
 
     saved_gpu = str(preset.get("gpu") or "")
-    tiers = PROVIDERS[provider].info.gpu_tiers
+    all_tiers = PROVIDERS[provider].info.gpu_tiers
+    allowed = provider_selection_tiers(provider, only_available=False)
+    tiers = allowed or all_tiers
     if saved_gpu not in tiers or provider != saved_provider:
         fallback_gpu = effective_machine(provider, preset, effective_ctx(preset))
         if saved_gpu and saved_gpu not in tiers:
@@ -576,7 +581,7 @@ def machine_choices(provider_name: str, include_cpu: bool = False) -> list[str]:
 
     CPU is never picked automatically; with `include_cpu` it is the last stop of the manual cycle.
     """
-    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    tiers = provider_selection_tiers(provider_name, only_available=False)
     names = [name for name, _ in sorted_tiers(tiers, include_cpu=False)]
     return [*names, "CPU"] if include_cpu and "CPU" in tiers else names
 
@@ -920,15 +925,17 @@ def effective_machine(
     that fits, like `modserve run` without --gpu. Otherwise the preset's own heuristic GPU is kept while the
     parameter estimate fits there. When nothing fits: the provider's largest machine.
     """
-    tiers = PROVIDERS[provider_name].info.gpu_tiers
-    choices = machine_choices(provider_name)
+    tiers = provider_selection_tiers(provider_name, only_available=True)
+    ordered = auto_gpu_order(provider_name, tiers)
+    rank = {name: i for i, (name, _tier) in enumerate(ordered)}
+    choices = list(rank)
     if need_fn is not None:
-        loads = {n: vram_load(need, t["vram"]) for n, t in sorted_tiers(tiers, include_cpu=False) if (need := need_fn(n)) is not None}
+        loads = {n: vram_load(need, t["vram"]) for n, t in ordered if (need := need_fn(n)) is not None}
         # Prefer a machine where it fits with headroom (the picker recommends at <= FIT_COMFORT); else any that fits.
         for limit in (FIT_COMFORT, 1.0):
             fits = [n for n, load in loads.items() if load <= limit]
             if fits:
-                return min(fits, key=lambda n: (tier_cost(tiers[n]), tiers[n]["rank"]))
+                return min(fits, key=rank.__getitem__)
         if loads:
             return choices[-1] if choices else str(preset.get("gpu", ""))
     gpu = str(preset.get("gpu", ""))
@@ -941,8 +948,10 @@ def effective_machine(
         need = None
     if gpu in tiers and (need is None or vram_load(need, tiers[gpu]["vram"]) <= 1.0):
         return gpu
-    if need is not None and (fit := fitting_tiers(tiers, need)):
-        return fit[0][0]
+    if need is not None:
+        fit = next((n for n, tier in ordered if vram_load(need, tier["vram"]) <= 1.0), None)
+        if fit is not None:
+            return fit
     return choices[-1] if choices else gpu
 
 
@@ -974,14 +983,14 @@ RECOMMEND_CTX = 65536  # the starred quant is judged at this context when the de
 
 def machine_options(provider_name: str, params_b: float | None, ctx_size: int, cache: str, need_gb: float | None = None) -> list[MachineOption]:
     """Machines of the provider (smallest first) with fit status and the cheapest fitting one flagged."""
-    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    tiers = provider_selection_tiers(provider_name, only_available=True)
     need = need_gb if need_gb is not None else (estimate_gguf_vram(params_b, ctx_size, cache) if params_b is not None else None)
     rows: list[tuple[str, dict[str, Any], float | None]] = []
-    for name, tier in sorted_tiers(tiers, include_cpu=False):
+    for name, tier in auto_gpu_order(provider_name, tiers):
         rows.append((name, tier, vram_load(need, tier["vram"]) if need is not None else None))
-    comfortable = [(n, t) for n, t, load in rows if load is not None and load <= FIT_COMFORT]
-    fitting = comfortable or [(n, t) for n, t, load in rows if load is not None and load <= 1.0]
-    best = min(fitting, key=lambda nt: (tier_cost(nt[1]), nt[1]["rank"]))[0] if fitting else ""
+    comfortable = [n for n, _t, load in rows if load is not None and load <= FIT_COMFORT]
+    fitting = comfortable or [n for n, _t, load in rows if load is not None and load <= 1.0]
+    best = fitting[0] if fitting else ""
     out: list[MachineOption] = []
     for name, tier, load in rows:
         status = "unknown" if load is None else "fits" if load <= FIT_COMFORT else "tight" if load <= 1.0 else "too_big"
@@ -1436,7 +1445,7 @@ def fetch_provider_balance(name: str) -> dict[str, str]:
     if provider is None or not hasattr(provider, "balance"):
         return {}
     try:
-        return provider.balance() or {}
+        return snapshot_provider(provider).balance() or {}  # isolated catalog: balance refresh never mutates the live tiers
     except Exception:
         return {}
 
