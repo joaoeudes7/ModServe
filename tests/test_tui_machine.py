@@ -1434,3 +1434,34 @@ def test_confirm_provider_switch_respects_max_price_ceiling(monkeypatch, tmp_pat
     finally:
         provider.info.gpu_tiers.clear()
         provider.info.gpu_tiers.update(saved)
+
+
+def test_confirm_keeps_price_warning_when_cache_warning_present(monkeypatch, tmp_path) -> None:
+    import src.tui.app as tui
+    from src.providers import PROVIDERS
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    provider = PROVIDERS["runpod"]
+    saved = {k: dict(v) for k, v in provider.info.gpu_tiers.items()}
+    try:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update({
+            "RTX 4090": {"vram": 24, "rank": 4, "cost_per_hour": 0.90, "available": True},
+        })
+        preset = {
+            "model_id": "org/m-1B-GGUF", "params_b": 1.0, "gpu": "RTX 4090",
+            "timeout": "4h", "cache": "turbo4",
+        }
+
+        async def _run() -> str:
+            app = _Host(tui.ConfirmScreen("runpod", preset, check_arch=False))
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                return str(app.screen.query_one("#confirm-image", Static).render())
+
+        text = asyncio.run(_run())
+        assert "above the max hourly price" in text
+        assert "isn't supported by this image" in text
+    finally:
+        provider.info.gpu_tiers.clear()
+        provider.info.gpu_tiers.update(saved)

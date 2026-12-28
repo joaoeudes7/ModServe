@@ -1716,7 +1716,7 @@ class ConfirmScreen(ModalScreen[bool]):
             warn += f"\n  [#d4574c]✗ {price_msg}[/]"
         requested = str(p.get("cache") or DEFAULT_PRESET_CACHE)
         if engine.kv_cache_types and requested not in ("auto", "") and coerce_cache_type(requested, image) != requested:
-            warn = (
+            warn += (
                 f"\n  [#d4a72c]⚠ cache {requested} isn't supported by this image; it will run with {coerce_cache_type(requested, image)}.[/]"
             )
         load, bar = fit_life(self.provider, gpu, p.get("params_b"), ctx, fit_cache, need)

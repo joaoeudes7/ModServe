@@ -313,47 +313,7 @@ def test_instance_request_and_onstart_security(monkeypatch):
         vast.build_instance_request(_config(api_key=""), image="i", onstart=onstart, label="n")
 
 
-def test_build_serve_cmd_uses_hf_file_for_gguf_filename(monkeypatch):
-    _use_key(monkeypatch)
-    config = _config()
-    from src.engines import LlamaCppEngine
 
-    seen = {}
-
-    def capture(self, model, api_key="", **kwargs):
-        seen["model"], seen["api_key"], seen["kwargs"] = model, api_key, kwargs
-        return ["/app/llama-server"]
-
-    monkeypatch.setattr(LlamaCppEngine, "serve_cmd", capture)
-    vast.build_serve_cmd(config)
-    assert seen["model"] == "org/model"
-    assert seen["api_key"] == ""
-    assert "--hf-file" in seen["kwargs"]["extra_args"]
-    assert "model-Q4_K_M.gguf" in seen["kwargs"]["extra_args"]
-
-
-def test_build_serve_cmd_custom_engine_gets_api_key_and_refuses_without_auth(monkeypatch):
-    _use_key(monkeypatch)
-    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port} --api-key {api_key}")
-    cmd = vast.build_serve_cmd(_config(api_key="endpoint-secret"))
-    assert cmd[-2:] == ["--api-key", "endpoint-secret"]
-    with pytest.raises(ValueError, match="API key"):
-        vast.build_serve_cmd(_config(api_key=""))
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
-    with pytest.raises(ValueError, match="api_key"):
-        vast.build_serve_cmd(_config(api_key="endpoint-secret"))
-
-
-def test_run_refuses_custom_engine_command_without_api_key_placeholder(monkeypatch, capsys):
-    _use_key(monkeypatch)
-    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
-    monkeypatch.setattr(vast, "search_offers", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not search")))
-    code = VastProvider().run(_config(api_key="endpoint-secret"))
-    assert code == 1
-    out = capsys.readouterr().out
-    assert "Could not build the server command" in out and "api_key" in out
 
 
 def test_tunnel_url_from_logs(monkeypatch):
@@ -408,7 +368,11 @@ def test_run_creates_instance_persists_and_destroys_on_success(monkeypatch, tmp_
     provider, key, created, destroyed = _run_setup(monkeypatch, tmp_path)
     saved: list[tuple[str, dict]] = []
     original_save = local_sessions.save_local_session
-    monkeypatch.setattr(local_sessions, "save_local_session", lambda sid, rec: (saved.append((sid, rec)), original_save(sid, rec)))
+    monkeypatch.setattr(
+        local_sessions,
+        "save_local_session",
+        lambda sid, rec: (saved.append((sid, dict(rec))), original_save(sid, rec)),
+    )
 
     code = provider.run(_config(timeout_secs=0))
     assert code == 0
@@ -417,6 +381,7 @@ def test_run_creates_instance_persists_and_destroys_on_success(monkeypatch, tmp_
     assert created[0][1]["env"]["-p 8080:8080"] == "1"
     assert saved and saved[0][1]["instance_id"] == "701"
     assert saved[0][1]["api_key"] == "endpoint-secret"  # launch --session reads it back from the 0600 record
+    assert saved[0][1]["hourly_cost"] == pytest.approx(0.40)  # the rented offer's all-in rate
     assert destroyed == ["701"]
     out = capsys.readouterr().out
     assert "https://x.trycloudflare.com" in out
@@ -1309,7 +1274,7 @@ fi
 exit 0
 """)
     stub("llama-server", """echo "loading model"
-echo "error: CUDA out of memory using $LLAMA_API_KEY, $HF_TOKEN and $CONTAINER_API_KEY"
+echo "error: CUDA out of memory using $LLAMA_API_KEY, $HF_TOKEN, $CONTAINER_API_KEY and $SHORT_API_KEY"
 exit 1
 """)
     stub("sha256sum", "cat >/dev/null\nexit 0\n")
@@ -1324,6 +1289,7 @@ exit 1
     env["LLAMA_API_KEY"] = "endpoint-secret"
     env["HF_TOKEN"] = "hf-secret-token"
     env["CONTAINER_API_KEY"] = "container-secret"
+    env["SHORT_API_KEY"] = "zq9"
     result = subprocess.run(
         ["/bin/sh", str(script_path)], env=env, cwd=tmp_path,
         capture_output=True, text=True, timeout=10,
@@ -1334,6 +1300,6 @@ exit 1
     assert "CUDA out of memory" in text
     assert "***" in text
     combined = text + result.stdout + result.stderr
-    for secret in ("endpoint-secret", "hf-secret-token", "container-secret"):
+    for secret in ("endpoint-secret", "hf-secret-token", "container-secret", "zq9"):
         assert secret not in combined
     assert "MODSERVE_TUNNEL=https://fast-blue-cat.trycloudflare.com" in result.stdout

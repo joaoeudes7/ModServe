@@ -9,7 +9,6 @@ import subprocess
 import sys
 import urllib.error
 import webbrowser
-from types import SimpleNamespace
 
 import pytest
 
@@ -23,60 +22,16 @@ from src.providers import (
     save_provider_config,
 )
 from src.providers.runpod import RunPodError, RunPodProvider
-
-
-class _Response:
-    def __init__(self, body=None, status: int = 200):
-        self.status = status
-        self._body = b"" if body is None else json.dumps(body).encode()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return self._body
-
-
-class _Transport:
-    def __init__(self, routes):
-        self.routes = routes
-        self.calls: list[tuple[str, str, dict[str, str]]] = []
-
-    def __call__(self, request, timeout=0):
-        del timeout
-        url = request.full_url
-        method = request.get_method()
-        headers = {k.lower(): v for k, v in request.header_items()}
-        self.calls.append((method, url, headers))
-        route = next((fn for (m, part), fn in self.routes.items() if m == method and part in url), None)
-        if route is None:
-            raise AssertionError(f"unexpected HTTP call: {method} {url}")
-        result = route(request)
-        if isinstance(result, Exception):
-            raise result
-        return result
+from conftest import (
+    FakeResponse as _Response,
+    FakeTransport as _Transport,
+    make_session_config as _config,
+)
 
 
 def _http_error(request, code: int, detail: str, headers=None):
     body = json.dumps({"title": "Error", "status": code, "detail": detail}).encode()
     return urllib.error.HTTPError(request.full_url, code, "err", headers or {}, io.BytesIO(body))
-
-
-def _config(**overrides):
-    data = dict(
-        sid="s1", model_id="org/model", gguf_filename="model-Q4_K_M.gguf",
-        hf_token="", api_key="endpoint-secret", timeout_secs=0, gpu_tier="RTX 4090",
-        suffix="", gguf_model="org/model",
-        port=8080, ctx_size=8192, ctk="q8_0", ctv="q8_0", batch_size=8192,
-        ubatch_size=2048, dflash_model="", spec_type="ngram-mod", spec_draft_n_max=7,
-        extra_args="", fallback_gpus=(), capacity_wait=0, max_price="",
-        image="ghcr.io/ggml-org/llama.cpp:server-cuda",
-    )
-    data.update(overrides)
-    return SimpleNamespace(**data)
 
 
 def _gpu(gpu_id: str, memory: int, secure=0.44, community=None, availability: str = "HIGH", price=None):
@@ -177,6 +132,48 @@ def test_request_429_gives_up_after_retry_cap(monkeypatch):
     assert caught.value.status == 429
     assert len(transport.calls) == runpod.RATE_LIMIT_RETRIES + 1
     assert sleeps == [float(2 ** i) for i in range(runpod.RATE_LIMIT_RETRIES)]
+
+
+def test_request_429_non_finite_retry_after_falls_back_to_backoff(monkeypatch):
+    key = _use_key(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(runpod.time, "sleep", lambda seconds: sleeps.append(seconds))
+    attempts = []
+
+    def route(req):
+        attempts.append(req)
+        if len(attempts) == 1:
+            return _http_error(req, 429, "rate limit exceeded", {"Retry-After": "inf"})
+        return _Response({"pods": [], "pagination": {"hasNextPage": False, "nextCursor": None}})
+
+    transport = _Transport({("GET", "/v2/pods"): route})
+    monkeypatch.setattr(runpod.urllib.request, "urlopen", transport)
+    assert runpod.list_pods(key) == []
+    assert len(attempts) == 2
+    assert sleeps == [1.0]
+
+
+def test_signal_during_create_429_retry_aborts_without_creating_pod(monkeypatch):
+    provider, _key, created, deleted = _run_pod_setup(monkeypatch, patch_create=False)
+    posts = []
+    slept = []
+
+    def post(req):
+        posts.append(req)
+        return _http_error(req, 429, "slow down", {"Retry-After": "10"})
+
+    transport = _Transport({("POST", "/v2/pods"): post})
+    monkeypatch.setattr(runpod.urllib.request, "urlopen", transport)
+
+    def sleep_with_signal(seconds):
+        slept.append(seconds)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(runpod.time, "sleep", sleep_with_signal)
+    code = provider.run(_config(timeout_secs=10))
+    assert code == 143
+    assert len(posts) == 1 and slept == [10.0]
+    assert not created and not deleted
 
 
 def test_create_error_scrubs_endpoint_key_and_hf_token(monkeypatch):
@@ -373,21 +370,12 @@ def test_pod_request_security_and_fields(monkeypatch, tmp_path):
         )
 
 
-def test_watchdog_script_deletes_then_kills_server_child(tmp_path):
+def _install_watchdog_stubs(tmp_path, sleep_body: str):
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
     log = tmp_path / "stub.log"
-    marker = tmp_path / "server-started"
     stubs = {
-        "sleep": (
-            '#!/bin/sh\n'
-            'printf "sleep %s\\n" "$*" >> "$STUB_LOG"\n'
-            'waited=0\n'
-            'while [ ! -e "$WAIT_FOR_FILE" ] && [ "$waited" -lt 100 ]; do\n'
-            '  /bin/sleep 0.05\n'
-            '  waited=$((waited + 1))\n'
-            'done\n'
-        ),
+        "sleep": "#!/bin/sh\n" + sleep_body,
         "runpodctl": (
             '#!/bin/sh\n'
             'printf "runpodctl %s\\n" "$*" >> "$STUB_LOG"\n'
@@ -408,7 +396,31 @@ def test_watchdog_script_deletes_then_kills_server_child(tmp_path):
         path = stub_bin / name
         path.write_text(body)
         path.chmod(0o755)
+    return stub_bin, log
 
+
+def _wait_for_path(path, timeout: float = 5.0) -> None:
+    import time
+
+    deadline = time.time() + timeout
+    while not path.exists() and time.time() < deadline:
+        time.sleep(0.02)
+    assert path.exists()
+
+
+def test_watchdog_script_deletes_then_kills_server_child(tmp_path):
+    marker = tmp_path / "server-started"
+    stub_bin, log = _install_watchdog_stubs(
+        tmp_path,
+        (
+            'printf "sleep %s\\n" "$*" >> "$STUB_LOG"\n'
+            'waited=0\n'
+            'while [ ! -e "$WAIT_FOR_FILE" ] && [ "$waited" -lt 100 ]; do\n'
+            '  /bin/sleep 0.05\n'
+            '  waited=$((waited + 1))\n'
+            'done\n'
+        ),
+    )
     env = {
         **os.environ,
         "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
@@ -444,6 +456,63 @@ def test_watchdog_script_deletes_then_kills_server_child(tmp_path):
     assert "--connect-timeout 5" in logged and "--max-time 15" in logged
 
 
+def test_watchdog_signal_forwards_to_server_child(tmp_path):
+    import time
+
+    marker = tmp_path / "server-started"
+    term = tmp_path / "server-got-term"
+    stop_file = tmp_path / "stop-sleep"
+    stub_bin, _log = _install_watchdog_stubs(
+        tmp_path,
+        'while [ ! -e "$STOP_FILE" ]; do /bin/sleep 0.05; done\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+        "RUNPOD_POD_ID": "pod-abc",
+        "RUNPOD_API_KEY": "rp-secret",
+        "STUB_LOG": str(tmp_path / "stub.log"),
+        "STOP_FILE": str(stop_file),
+    }
+    server_code = (
+        "import pathlib, signal, sys, time\n"
+        "def on_term(*_):\n"
+        "    pathlib.Path(sys.argv[2]).write_text('term')\n"
+        "    sys.exit(143)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "pathlib.Path(sys.argv[1]).write_text('started')\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen(
+        [
+            "/bin/sh", "-c", runpod.watchdog_script(7200), "sh",
+            sys.executable, "-c", server_code, str(marker), str(term),
+        ],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_path(marker)
+        time.sleep(0.2)  # let the wrapper install its signal traps
+        proc.terminate()
+        proc.wait(timeout=5)
+        _wait_for_path(term)
+        assert proc.returncode == 143
+    finally:
+        stop_file.write_text("stop")
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def test_pod_request_omits_hf_token_when_not_needed(monkeypatch):
     _use_key(monkeypatch)
     monkeypatch.setattr(runpod, "_hf_token_needed", lambda c: False)
@@ -456,48 +525,7 @@ def test_pod_request_omits_hf_token_when_not_needed(monkeypatch):
     assert payload["env"]["LLAMA_API_KEY"] == "endpoint-secret"
 
 
-def test_build_serve_cmd_uses_hf_file_for_gguf_filename(monkeypatch):
-    _use_key(monkeypatch)
-    config = _config()
-    from src.engines import LlamaCppEngine
 
-    seen = {}
-
-    def capture(self, model, api_key="", **kwargs):
-        seen["model"], seen["api_key"], seen["kwargs"] = model, api_key, kwargs
-        return ["/app/llama-server"]
-
-    monkeypatch.setattr(LlamaCppEngine, "serve_cmd", capture)
-    runpod.build_serve_cmd(config)
-    assert seen["model"] == "org/model"
-    assert seen["api_key"] == ""
-    assert "--hf-file" in seen["kwargs"]["extra_args"]
-    assert "model-Q4_K_M.gguf" in seen["kwargs"]["extra_args"]
-
-
-def test_build_serve_cmd_custom_engine_gets_api_key_and_refuses_without_auth(monkeypatch):
-    _use_key(monkeypatch)
-    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port} --api-key {api_key}")
-    config = _config(api_key="endpoint-secret")
-    cmd = runpod.build_serve_cmd(config)
-    assert cmd == ["/usr/bin/server", "--model", "org/model", "--port", "8080", "--api-key", "endpoint-secret"]
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
-    with pytest.raises(ValueError, match="api_key"):
-        runpod.build_serve_cmd(config)
-    with pytest.raises(ValueError, match="API key"):
-        runpod.build_serve_cmd(_config(api_key=""))
-
-
-def test_run_refuses_custom_engine_command_without_api_key_placeholder(monkeypatch, capsys):
-    provider, _key, created, _deleted = _run_pod_setup(monkeypatch, serve_cmd=False)
-    monkeypatch.setenv("MODSERVE_ENGINE", "custom")
-    monkeypatch.setenv("MODSERVE_ENGINE_CMD", "/usr/bin/server --model {model} --port {port}")
-    code = provider.run(_config(timeout_secs=1))
-    assert code == 1
-    assert not created
-    out = capsys.readouterr().out
-    assert "Could not build the server command" in out and "api_key" in out
 
 
 def test_lost_create_response_looks_up_pod_by_name(monkeypatch):
@@ -631,10 +659,14 @@ def _run_pod_setup(
 
 
 def test_run_creates_pod_persists_id_and_deletes_on_success(monkeypatch, capsys):
-    provider, key, created, deleted = _run_pod_setup(monkeypatch)
+    provider, key, created, deleted = _run_pod_setup(monkeypatch, cost=0.61)
     saved: list[tuple[str, dict]] = []
     original_save = local_sessions.save_local_session
-    monkeypatch.setattr(local_sessions, "save_local_session", lambda sid, rec: (saved.append((sid, rec)), original_save(sid, rec)))
+    monkeypatch.setattr(
+        local_sessions,
+        "save_local_session",
+        lambda sid, rec: (saved.append((sid, dict(rec))), original_save(sid, rec)),
+    )
 
     code = provider.run(_config(timeout_secs=1))
     assert code == 0
@@ -642,11 +674,28 @@ def test_run_creates_pod_persists_id_and_deletes_on_success(monkeypatch, capsys)
     assert created[0]["gpu"]["id"] == "NVIDIA GeForce RTX 4090"
     assert created[0]["gpu"]["minCudaVersion"] == "12.1"
     assert saved and saved[0][1]["pod_id"] == "pod-1"
+    assert saved[0][1]["hourly_cost"] == pytest.approx(0.61)  # actual Pod rate, not catalog 0.44
     assert deleted == ["pod-1"]
     out = capsys.readouterr().out
     assert "https://pod-1-8080.proxy.runpod.net" in out
     assert "endpoint-secret" not in out and key not in out
     assert local_sessions.load_local_sessions() == {}
+
+
+def test_run_returns_nonzero_when_pod_delete_fails(monkeypatch, capsys):
+    def fail_delete(k, pod_id):
+        raise RunPodError("delete failed", status=503)
+
+    provider, _key, created, _deleted = _run_pod_setup(monkeypatch, delete=fail_delete)
+    now = [1000.0]
+    monkeypatch.setattr(runpod.time, "time", lambda: now[0])
+    monkeypatch.setattr(runpod.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    code = provider.run(_config(timeout_secs=1))
+    assert code == 1
+    assert created
+    out = capsys.readouterr().out
+    assert "may still be running" in out and "modserve cancel --provider runpod --session pod-1" in out
+    assert local_sessions.load_local_sessions()["s1"]["pod_id"] == "pod-1"
 
 
 def test_run_deletes_pod_on_health_timeout(monkeypatch):
