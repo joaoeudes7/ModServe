@@ -1,43 +1,53 @@
+import pytest
+
 from src.engines import ENGINES, LlamaCppEngine
+
+
+def _fake_modal_image(monkeypatch):
+    import sys
+    import types
+
+    called: dict[str, object] = {}
+
+    class FakeImage:
+        def add_local_dir(self, *args, **kwargs):
+            return self
+
+        def entrypoint(self, *args, **kwargs):
+            return self
+
+        def env(self, *args, **kwargs):
+            called["env_kwargs"] = args[0] if args else kwargs
+            return self
+
+        def run_commands(self, *args, **kwargs):
+            return self
+
+        def apt_install(self, *args, **kwargs):
+            return self
+
+        def pip_install(self, *packages):
+            called["packages"] = packages
+            return self
+
+    def fake_from_registry(image, **kwargs):
+        called["image"] = image
+        called["kwargs"] = kwargs
+        return FakeImage()
+
+    fake_modal = types.SimpleNamespace(Image=types.SimpleNamespace(from_registry=fake_from_registry))
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    return called
 
 
 class TestLlamaCppEngine:
     def test_name(self):
         assert LlamaCppEngine.name == "llamacpp"
 
-    def test_image_uses_turboquant_registry(self, monkeypatch):
-        called = {}
-
-        class FakeImage:
-            def add_local_dir(self, *args, **kwargs):
-                return self
-
-            def entrypoint(self, *args, **kwargs):
-                return self
-
-            def env(self, *args, **kwargs):
-                called["env_kwargs"] = args[0] if args else kwargs
-                return self
-
-            def run_commands(self, *args, **kwargs):
-                return self
-
-            def apt_install(self, *args, **kwargs):
-                return self
-
-            def pip_install(self, *packages):
-                called["packages"] = packages
-                return self
-
-        def fake_from_registry(image, **kwargs):
-            called["image"] = image
-            called["kwargs"] = kwargs
-            return FakeImage()
-
-        monkeypatch.setattr("src.engines.modal.Image.from_registry", fake_from_registry)
-
-        engine = LlamaCppEngine()
-        engine.image()
+    def test_image_uses_turboquant_registry_and_sift_ref_env(self, monkeypatch, turbo_default):
+        called = _fake_modal_image(monkeypatch)
+        monkeypatch.delenv("MODSERVE_CONTEXT_SIFT_REF", raising=False)
+        LlamaCppEngine().image()
 
         assert called["image"] == "vito974/llama-cpp-turboquant:server-cuda12"
         assert called["kwargs"] == {"add_python": "3.12"}
@@ -45,75 +55,54 @@ class TestLlamaCppEngine:
         assert "hf-xet" in called["packages"]
         assert called["env_kwargs"]["HF_XET_ENABLE"] == "1"
         assert called["env_kwargs"]["HF_XET_HIGH_PERFORMANCE"] == "1"
+        sift_unpinned = next(p for p in called["packages"] if p.startswith("context-sift"))
+        assert sift_unpinned == "context-sift @ git+https://github.com/joaoeudes7/compact_llm_summary.git"
 
-    def test_serve_cmd_local_model(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/path/to/model.gguf")
-        assert "--model" in cmd
-        assert "/path/to/model.gguf" in cmd
-        assert "-hf" not in cmd
+        monkeypatch.setenv("MODSERVE_CONTEXT_SIFT_REF", " v1.2.3 ")
+        LlamaCppEngine().image()
+        sift_pinned = next(p for p in called["packages"] if p.startswith("context-sift"))
+        assert sift_pinned == "context-sift @ git+https://github.com/joaoeudes7/compact_llm_summary.git@v1.2.3"
 
-    def test_serve_cmd_home_relative_model(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("~/models/model.gguf")
-        assert "--model" in cmd
-        assert "-hf" not in cmd
+    @pytest.mark.parametrize(
+        ("model", "flag", "absent"),
+        [
+            ("/path/to/model.gguf", "--model", "-hf"),
+            ("~/models/model.gguf", "--model", "-hf"),
+            ("org/model", "-hf", "--model"),
+            ("hf://org/repo/file.gguf", "--model", "-hf"),
+        ],
+    )
+    def test_serve_cmd_model_formats(self, model, flag, absent):
+        cmd = LlamaCppEngine().serve_cmd(model)
+        assert flag in cmd
+        assert model in cmd
+        assert absent not in cmd
 
-    def test_serve_cmd_repo_id_uses_hf(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("org/model")
-        assert "-hf" in cmd
-        assert "org/model" in cmd
-
-    def test_serve_cmd_hf_uri(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("hf://org/repo/file.gguf")
-        assert "--model" in cmd
-        assert "hf://org/repo/file.gguf" in cmd
-        assert "-hf" not in cmd
-
-    def test_serve_cmd_with_api_key(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf", api_key="sk-456")
-        assert "--api-key" in cmd
-        assert "sk-456" in cmd
-        assert cmd[cmd.index("--api-key") + 1] == "sk-456"
-
-    def test_serve_cmd_turboquant_defaults(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf")
-        k_idx = cmd.index("--cache-type-k")
-        v_idx = cmd.index("--cache-type-v")
-        assert cmd[k_idx + 1] == "turbo4"
-        assert cmd[v_idx + 1] == "turbo4"
-
-    def test_serve_cmd_custom_ctk_ctv(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf", ctk="turbo3", ctv="turbo2")
-        k_idx = cmd.index("--cache-type-k")
-        v_idx = cmd.index("--cache-type-v")
-        assert cmd[k_idx + 1] == "turbo3"
-        assert cmd[v_idx + 1] == "turbo2"
-
-    def test_serve_cmd_has_turboquant_flags(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf")
-        assert "--cache-type-k" in cmd
-        assert "--cache-type-v" in cmd
+    def test_serve_cmd_defaults(self):
+        cmd = LlamaCppEngine().serve_cmd("/model.gguf")
+        assert cmd[cmd.index("--cache-type-k") + 1] == "turbo4"
+        assert cmd[cmd.index("--cache-type-v") + 1] == "turbo4"
         assert "--flash-attn" in cmd
         assert "--no-mmap" in cmd
         assert "--mlock" in cmd
-        assert "--cache-ram" in cmd
-
-    def test_serve_cmd_uses_model_free_speculative_decoding(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf")
-
         assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
+        assert "--cache-prompt" in cmd
+        assert cmd[cmd.index("--cache-reuse") + 1] == "256"
+        assert cmd[cmd.index("--cache-ram") + 1] == "4096"
+        assert "--cache-idle-slots" in cmd
+        assert "--kv-unified" in cmd
+        assert cmd[cmd.index("--n-gpu-layers") + 1] == "999"
+
+    def test_serve_cmd_overrides(self):
+        engine = LlamaCppEngine()
+        cmd = engine.serve_cmd("/model.gguf", api_key="sk-456", ctk="turbo3", ctv="turbo2", ctx_size=32768)
+        assert cmd[cmd.index("--api-key") + 1] == "sk-456"
+        assert cmd[cmd.index("--cache-type-k") + 1] == "turbo3"
+        assert cmd[cmd.index("--cache-type-v") + 1] == "turbo2"
+        assert cmd[cmd.index("--ctx-size") + 1] == "32768"
 
     def test_serve_cmd_with_dflash_model(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd(
+        cmd = LlamaCppEngine().serve_cmd(
             "ggml-org/Qwen3.8-27B-GGUF:Q4_K_M",
             dflash_model="incoai/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M",
             spec_type="draft-dflash",
@@ -124,28 +113,6 @@ class TestLlamaCppEngine:
         assert cmd[cmd.index("--spec-type") + 1] == "draft-dflash"
         assert cmd[cmd.index("--spec-draft-n-max") + 1] == "7"
         assert cmd.index("-hfd") < cmd.index("--spec-type")
-
-    def test_serve_cmd_reuses_cached_prompt_chunks(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf")
-
-        assert "--cache-prompt" in cmd
-        assert cmd[cmd.index("--cache-reuse") + 1] == "256"
-        assert cmd[cmd.index("--cache-ram") + 1] == "1024"
-        assert "--cache-idle-slots" in cmd
-        assert "--kv-unified" in cmd
-
-    def test_serve_cmd_ctx_size(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf", ctx_size=32768)
-        ctx_idx = cmd.index("--ctx-size")
-        assert cmd[ctx_idx + 1] == "32768"
-
-    def test_serve_cmd_ngl_flag(self):
-        engine = LlamaCppEngine()
-        cmd = engine.serve_cmd("/model.gguf")
-        ngl_idx = cmd.index("--n-gpu-layers")
-        assert cmd[ngl_idx + 1] == "999"
 
 
 class TestEnginesDict:
@@ -185,11 +152,13 @@ class TestEngineAgnostic:
         out = LlamaCppEngine().parse_metrics("GPU KV cache usage: 12.5%, Avg prompt throughput: 33.1 tok/s")
         assert out == {"gpu_cache": "12.5", "throughput": "33.1"}
 
-    def test_run_argv_without_cache_flags(self):
+    def test_run_argv_without_cache_flags_and_with_session(self):
         from src.tui.state import build_run_argv
 
         argv = build_run_argv("modal", "org/m", with_cache=False)
         assert "--cache-type-k" not in argv
+        sess_argv = build_run_argv("colab", "org/m", session="ui-run-2")
+        assert "--session" in sess_argv and sess_argv[sess_argv.index("--session") + 1] == "ui-run-2"
 
 
 def test_custom_engine_template_with_braces_and_spaces():
@@ -209,3 +178,31 @@ def test_custom_engine_keeps_default_looking_image(tmp_path, monkeypatch):
     assert get_docker_image() == DEFAULT_DOCKER_IMAGE
     from src.providers import load_config
     assert load_config()["docker_image"] == DEFAULT_DOCKER_IMAGE
+
+
+def test_import_engines_does_not_require_modal(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "modal", None)
+    import src.engines as engines_mod
+
+    reloaded = importlib.reload(engines_mod)
+    assert reloaded.DEFAULT_ENGINE == "llamacpp"
+
+
+def test_local_draft_path_reuses_download_gguf(monkeypatch):
+    import src.engines as engines
+    import src.gguf_files as gguf_files
+
+    calls = []
+
+    def fake_download_gguf(repo, filename, token=None):
+        calls.append((repo, filename, token))
+        return "/cache/draft-00001-of-00002.gguf"
+
+    monkeypatch.setenv("HF_TOKEN", "tok-123")
+    monkeypatch.setattr(gguf_files, "download_gguf", fake_download_gguf)
+
+    assert engines._local_draft_path("org/repo:draft-00001-of-00002.gguf") == "/cache/draft-00001-of-00002.gguf"
+    assert calls == [("org/repo", "draft-00001-of-00002.gguf", "tok-123")]

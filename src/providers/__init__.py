@@ -1,20 +1,33 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import pathlib
 import shutil
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 DEFAULT_CONFIG_PATH = pathlib.Path.home() / ".config" / "modserve" / "config.json"
 PROVIDER_ENV_VAR = "MODSERVE_PROVIDER"
+GPU_FALLBACK_ENV_VAR = "MODSERVE_GPU_FALLBACK"
 
 
 AUTO_DOCKER_IMAGE = "auto"
-DEFAULT_DOCKER_IMAGE = "vito974/llama-cpp-turboquant:server-cuda12"
+UPSTREAM_CUDA_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"  # mainline llama.cpp (DFlash-2, newest architectures)
+DEFAULT_DOCKER_IMAGE = UPSTREAM_CUDA_IMAGE  # default: llama.cpp main, rebuilt daily upstream (its q8_0/q4_0 KV is rotated since b8xxx)
+TURBO_CUDA_IMAGE = "vito974/llama-cpp-turboquant:server-cuda12"  # TheTom fork, May 2026 build (turbo2/3/4 KV)
+TURBO_CUDA_NEWER_IMAGE = "ghadeb/llama-cpp-turboquant:v0.1.0"  # same fork merged with upstream fca3093, Aug 2026, CUDA 12.8
 
+
+_ARCH_UPSTREAM = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/src/llama-arch.cpp"
+# Pinned to the commit baked into TURBO_CUDA_IMAGE (build_info b1-c6ca418 in its logs); the branch head is newer.
+_ARCH_TURBO = "https://raw.githubusercontent.com/TheTom/llama-cpp-turboquant/c6ca418/src/llama-arch.cpp"
+# ghadeb's build tracks the fork's branch (upstream fca3093 merged in): the branch head is the closest public source.
+_ARCH_TURBO_NEWER = "https://raw.githubusercontent.com/TheTom/llama-cpp-turboquant/feature/turboquant-kv-cache/src/llama-arch.cpp"
 
 STANDARD_KV_TYPES: tuple[str, ...] = ("q8_0", "q4_0", "f16")
 TURBO_KV_TYPES: tuple[str, ...] = ("turbo4", "turbo3", "turbo2", *STANDARD_KV_TYPES)
@@ -31,6 +44,7 @@ class ImagePreset:
 
     label: str
     image: str
+    short: str = ""  # name of the row in compact pickers ("" = not offered on its own)
     engine: str = "llamacpp"
     match: tuple[str, ...] = ()
     # KV cache types this image's llama-server accepts (first = preferred default).
@@ -38,31 +52,66 @@ class ImagePreset:
     device: str = "gpu"  # "gpu" (CUDA build) or "cpu" (no CUDA needed)
     binary: str = "/app/llama-server"  # server executable inside the image
     drop_flags: tuple[str, ...] = ()  # llama-server flags this fork does not understand
+    arch_source: str = ""  # raw llama-arch.cpp of the fork, to check which model architectures it can load
 
 
 # Single source of truth: add a row here to expose a new image in the CLI, TUI and auto-select.
 # Non-turbo images only support standard KV types (f16, q8_0, q4_0...).
 IMAGE_PRESETS: tuple[ImagePreset, ...] = (
-    ImagePreset("TurboQuant CUDA 12 (default, turbo KV)", DEFAULT_DOCKER_IMAGE, kv_cache_types=TURBO_KV_TYPES),
-    ImagePreset("llama.cpp upstream CUDA (q8_0/f16 KV)", "ghcr.io/ggml-org/llama.cpp:server-cuda"),
-    ImagePreset("llama.cpp upstream CPU (slow, no GPU)", "ghcr.io/ggml-org/llama.cpp:server", device="cpu"),
+    ImagePreset("llama.cpp upstream CUDA (default, q8_0/q4_0 KV)", UPSTREAM_CUDA_IMAGE, short="upstream", arch_source=_ARCH_UPSTREAM),
+    ImagePreset("TurboQuant CUDA 12 (turbo KV, May build)", TURBO_CUDA_IMAGE, short="turbo May", kv_cache_types=TURBO_KV_TYPES, arch_source=_ARCH_TURBO),
+    ImagePreset("TurboQuant CUDA 12.8 (turbo KV, newer: Aug build)", TURBO_CUDA_NEWER_IMAGE, short="turbo Aug", kv_cache_types=TURBO_KV_TYPES, arch_source=_ARCH_TURBO_NEWER),
+    ImagePreset("llama.cpp upstream CPU (slow, no GPU)", "ghcr.io/ggml-org/llama.cpp:server", device="cpu", arch_source=_ARCH_UPSTREAM),
+    ImagePreset(
+        "llama.cpp upstream CUDA (Muse Glimmer; needs mainline llama.cpp)",
+        UPSTREAM_CUDA_IMAGE,
+        match=("muse-glimmer", "muse glimmer"),
+        arch_source=_ARCH_UPSTREAM,
+    ),
     ImagePreset(
         "Ternary Bonsai 2.5 27B CUDA (PTQ1_0/PQ2_0)",
         "mhald/ternary-bonsai-27b-gguf-llamacpp-cuda",
+        short="bonsai",
         match=("bonsai", "ptq1_0", "pq2_0"),
     ),
     ImagePreset(
         "ik_llama.cpp CUDA 12 (IQ_KT / MoE tuning)",
         "ghcr.io/ikawrakow/ik-llama-cpp:cu12-server",
+        short="ik_llama",
         match=("iq1_kt", "iq2_kt", "iq3_kt", "iq4_kt"),
+        arch_source="https://raw.githubusercontent.com/ikawrakow/ik_llama.cpp/main/src/llama-arch.cpp",
     ),
 )
+
+# Dory 2.0 (NVIDIA Nemotron Labs) is not in any published image yet. Build one from NVIDIA's branch with
+# `scripts/make-dory2-image.sh`, push it to your registry and set MODSERVE_DORY2_IMAGE=<your/image:tag>: it is then
+# selected automatically for models whose name contains "dory" (Colab/Kaggle compile the same branch, no image needed).
+_DORY2_IMAGE = os.environ.get("MODSERVE_DORY2_IMAGE", "").strip()
+if _DORY2_IMAGE:
+    IMAGE_PRESETS = (
+        *IMAGE_PRESETS,
+        ImagePreset(
+            "llama.cpp Dory 2.0 (NVIDIA branch, your build)", _DORY2_IMAGE, short="dory", match=("dory",),
+            arch_source="https://raw.githubusercontent.com/shan18/llama.cpp/nemotron-academia/src/llama-arch.cpp",
+        ),
+    )
 
 # (label, image) pairs for pickers, with the auto entry first.
 DOCKER_IMAGE_PRESETS: list[tuple[str, str]] = [
     ("Auto-select (match by model name / format)", AUTO_DOCKER_IMAGE),
     *((p.label, p.image) for p in IMAGE_PRESETS),
 ]
+
+
+# Model architectures only a specific llama.cpp fork can load -> the fork Colab/Kaggle compile for them.
+# Dory 2.0 is not in mainline yet (ggml-org/llama.cpp#32766): NVIDIA's model card builds shan18/llama.cpp@nemotron-academia.
+ARCH_FORKS: dict[str, str] = {"dory": "dory"}
+
+
+def fork_for_arch(arch: str) -> str:
+    """Fork name (see binary_cache `_FORKS`) needed to load `arch`, "" when mainline/turbo can."""
+    arch = (arch or "").lower()
+    return next((fork for prefix, fork in ARCH_FORKS.items() if arch.startswith(prefix)), "")
 
 
 def select_image_preset(model_name: str = "", gguf_filename: str = "", engine: str = "llamacpp", device: str = "gpu") -> ImagePreset | None:
@@ -87,7 +136,7 @@ def image_warnings(model_name: str, gguf_filename: str, device: str, image: str)
         notes.append(f"Image {image} is a CUDA build and will not start without a GPU; pick the CPU image.")
     haystack = f"{model_name} {gguf_filename}".lower()
     for fork in IMAGE_PRESETS:
-        if fork.device == "gpu" and fork.match and any(pat in haystack for pat in fork.match):
+        if fork.device == "gpu" and fork.match and fork.arch_source != _ARCH_UPSTREAM and any(pat in haystack for pat in fork.match):
             notes.append(
                 f"This model's format needs the '{fork.label}' fork, which has no CPU build; "
                 "the upstream CPU image may fail to load it."
@@ -96,12 +145,41 @@ def image_warnings(model_name: str, gguf_filename: str, device: str, image: str)
     return notes
 
 
+def image_choices(engine: str = "llamacpp", dflash: bool = False) -> list[tuple[str, str]]:
+    """(short name, image) rows a GPU run can pick from, automatic ("") first. DFlash-2 needs mainline."""
+    rows = [(p.short, p.image) for p in IMAGE_PRESETS if p.short and p.engine == engine and p.device == "gpu"]
+    if dflash:
+        rows = [row for row in rows if row[1] == UPSTREAM_CUDA_IMAGE]
+    return [("auto", ""), *rows]
+
+
 def kv_cache_types_for_image(image: str) -> tuple[str, ...]:
     """KV cache types supported by `image`; unknown/custom images get the standard set."""
     for preset in IMAGE_PRESETS:
         if preset.image == image:
             return preset.kv_cache_types
     return STANDARD_KV_TYPES
+
+
+# KV cache profiles: (label, TurboQuant type, standard type, note). The same profile resolves to whatever the
+# run's image supports: a TurboQuant image gets the turbo type, a mainline image (or Colab/Kaggle) the standard one.
+KV_PROFILES: dict[str, tuple[str, str, str, str]] = {
+    "quality": ("quality", "f16", "f16", "full precision, most VRAM"),
+    "balanced": ("balanced", "turbo4", "q8_0", "near-lossless (turbo4 4.5 bpv / q8_0 8.5 bpv)"),
+    "low": ("low memory", "turbo3", "q4_0", "turbo3 3.5 bpv / q4_0 4.5 bpv"),
+    "min": ("max compression", "turbo2", "q4_0", "turbo2 ~2.5 bpv on TurboQuant images; mainline has nothing below q4_0, so it equals low memory there"),
+}
+
+
+KV_PROFILE_ORDER: tuple[str, ...] = ("auto", "quality", "balanced", "low", "min")
+
+
+def profile_cache(profile: str, allowed: tuple[str, ...] | list[str]) -> str:
+    """The cache type `profile` means on an image that supports `allowed`."""
+    _label, turbo, standard, _note = KV_PROFILES[profile]
+    if turbo in allowed:
+        return turbo
+    return standard if standard in allowed else allowed[0]
 
 
 def image_preset_for(image: str) -> ImagePreset | None:
@@ -223,9 +301,12 @@ class ProviderInfo:
     gpu_tiers: dict[str, dict[str, Any]]
     cost_unit: str  # "usd", "cu", or "free"
     external_runner: bool = False  # runs via a notebook/CLI session instead of Modal deploy
+    enforces_timeout: bool = True  # the session really ends at --timeout
+    max_timeout_secs: int = 24 * 3600
     login_cmd: tuple[str, ...] = ()  # argv the TUI runs to start authentication
     cli_bin: str = ""  # executable name; defaults to `name`
     pip_package: str = ""  # package that provides the CLI/SDK (for guided install)
+    version_args: tuple[str, ...] = ("--version",)  # makes the CLI print its own version
 
     @property
     def cli_name(self) -> str:
@@ -301,22 +382,103 @@ def get_extra_args() -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+_CONFIG_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
+
+
 def load_config() -> dict[str, Any]:
+    global _CONFIG_CACHE
     path = get_config_path()
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        st = path.stat()
+    except OSError:
+        _CONFIG_CACHE = None
+        return {}
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _CONFIG_CACHE
+    if cached is not None and cached[:3] == key:
+        return copy.deepcopy(cached[3])
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        data = raw if isinstance(raw, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+    _CONFIG_CACHE = (*key, data)
+    return copy.deepcopy(data)
+
+
+def _atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def save_config(data: dict[str, Any]) -> pathlib.Path:
-    path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    """Write the config atomically (0600 temp file + rename): a crash or concurrent writer never leaves half a JSON."""
+    global _CONFIG_CACHE
+    path = _atomic_write_json(get_config_path(), data)
+    _CONFIG_CACHE = None
     return path
+
+
+_IMAGE_PIN_TTL = 7 * 24 * 3600
+
+
+def _registry_digest(image: str) -> str:
+    """Current `sha256:...` of a public ghcr.io `repo:tag` ('' when it cannot be read)."""
+    import urllib.request
+
+    repo, _, tag = image.removeprefix("ghcr.io/").partition(":")
+    try:
+        with urllib.request.urlopen(f"https://ghcr.io/token?scope=repository:{repo}:pull", timeout=10) as resp:
+            token = json.loads(resp.read())["token"]
+        accept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+        request = urllib.request.Request(
+            f"https://ghcr.io/v2/{repo}/manifests/{tag}", method="HEAD",
+            headers={"Authorization": f"Bearer {token}", "Accept": accept},
+        )
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            digest = resp.headers.get("docker-content-digest", "")
+    except Exception:
+        return ""
+    return digest if digest.startswith("sha256:") else ""
+
+
+def pinned_upstream_ref(now: float | None = None) -> str:
+    """The mainline image by digest, refreshed weekly ('' = use the tag).
+
+    Modal keeps the image it built for a tag forever, so `server-cuda` would stay at whatever llama.cpp it had
+    on the first build. `MODSERVE_IMAGE_REF` overrides it; `MODSERVE_PIN_IMAGE=0` turns pinning off.
+    """
+    if os.environ.get("MODSERVE_IMAGE_REF"):
+        return os.environ["MODSERVE_IMAGE_REF"]
+    if os.environ.get("MODSERVE_PIN_IMAGE") == "0":
+        return ""
+    now = time.time() if now is None else now
+    config = dict(load_config())
+    pin = config.get("upstream_pin") or {}
+    if pin.get("ref") and now - float(pin.get("at") or 0) < _IMAGE_PIN_TTL:
+        return str(pin["ref"])
+    digest = _registry_digest(UPSTREAM_CUDA_IMAGE)
+    if not digest:
+        return str(pin.get("ref") or "")  # offline: keep the last one
+    ref = f"{UPSTREAM_CUDA_IMAGE.rsplit(':', 1)[0]}@{digest}"
+    config["upstream_pin"] = {"ref": ref, "at": now}
+    try:
+        save_config(config)
+    except OSError:
+        pass
+    return ref
 
 
 def get_config_dir() -> pathlib.Path:
@@ -346,10 +508,7 @@ def load_provider_config(provider_name: str) -> dict[str, Any]:
 
 
 def save_provider_config(provider_name: str, data: dict[str, Any]) -> pathlib.Path:
-    path = get_provider_config_path(provider_name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _atomic_write_json(get_provider_config_path(provider_name), data)
 
 
 def load_default_provider() -> str:
@@ -414,20 +573,117 @@ PROVIDERS: dict[str, Provider] = {
     "kaggle": KaggleProvider(),
 }
 
+def gpu_fallback_choices(provider_name: str = "colab") -> tuple[str, ...]:
+    """Non-CPU GPU tiers of `provider_name`, cheapest first (no hardcoded list)."""
+    tiers = PROVIDERS[provider_name].info.gpu_tiers
+    return tuple(
+        sorted(
+            (name for name in tiers if name != "CPU"),
+            key=lambda name: (tiers[name].get("cu_per_hour", tiers[name].get("cost_per_hour", 0)), tiers[name].get("rank", 0)),
+        )
+    )
+
+
+def parse_gpu_fallback(raw: str, provider_name: str = "colab") -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Parse a `gpu_fallback` string ('auto' | 'none' | 'L4,T4') -> (mode, ordered_gpus, invalid_tokens)."""
+    text = (raw or "").strip()
+    if not text or text.lower() == "auto":
+        return "auto", (), ()
+    if text.lower() == "none":
+        return "none", (), ()
+    provider = PROVIDERS[provider_name]
+    normalize = getattr(provider, "normalize_gpu", None)
+    tiers = provider.info.gpu_tiers
+    gpus: list[str] = []
+    invalid: list[str] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            gpu = normalize(token) if normalize is not None else token
+        except ValueError:
+            invalid.append(token)
+            continue
+        if gpu == "CPU" or gpu not in tiers:
+            invalid.append(token)
+            continue
+        if gpu not in gpus:
+            gpus.append(gpu)
+    return "custom", tuple(gpus), tuple(invalid)
+
+
+def resolve_gpu_fallback_setting(
+    cli_value: str = "",
+    provider_name: str = "colab",
+) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
+    """Resolve fallback precedence (--fallback-gpu > MODSERVE_GPU_FALLBACK > config.json > 'auto').
+
+    Returns (source, mode, ordered_gpus, invalid_tokens) with source in ('cli', 'env', 'config', 'default').
+    """
+    sources = (
+        ("cli", lambda: cli_value or ""),
+        ("env", lambda: os.environ.get(GPU_FALLBACK_ENV_VAR, "")),
+        ("config", lambda: str(load_config().get("gpu_fallback") or "")),
+    )
+    for source, read in sources:
+        if raw := read().strip():
+            return (source, *parse_gpu_fallback(raw, provider_name))
+    return "default", "auto", (), ()
+
+
+def format_gpu_fallback(mode: str, gpus: tuple[str, ...] | list[str] = ()) -> str:
+    """Serialize a fallback mode and ordered GPU list to the config.json value."""
+    normalized = (mode or "auto").strip().lower()
+    if normalized == "auto":
+        return "auto"
+    if normalized == "none":
+        return "none"
+    cleaned = [g.strip() for g in gpus if g and g.strip()]
+    return ",".join(dict.fromkeys(cleaned)) if cleaned else "none"
+
+
+def fallback_gpu_candidates(
+    provider_name: str,
+    primary_gpu: str,
+    *,
+    mode: str,
+    gpus: tuple[str, ...] = (),
+    fits_fn: Any = None,
+) -> tuple[str, ...]:
+    """Ordered fallback GPUs excluding `primary_gpu`, optionally filtered by `fits_fn(gpu) -> bool`."""
+    if mode == "none":
+        return ()
+    pool = gpu_fallback_choices(provider_name) if mode == "auto" else gpus
+    out: list[str] = []
+    for gpu in pool:
+        if gpu == primary_gpu or gpu in out:
+            continue
+        if fits_fn is None or fits_fn(gpu):
+            out.append(gpu)
+    return tuple(out)
+
+
 __all__ = [
     "DEFAULT_CONFIG_PATH",
+    "GPU_FALLBACK_ENV_VAR",
     "PROVIDER_ENV_VAR",
     "PROVIDERS",
     "Provider",
     "ProviderInfo",
+    "fallback_gpu_candidates",
+    "format_gpu_fallback",
     "get_config_dir",
     "get_config_path",
     "get_provider",
     "get_provider_config_path",
+    "gpu_fallback_choices",
     "list_providers",
     "load_config",
     "load_default_provider",
     "load_provider_config",
+    "parse_gpu_fallback",
+    "resolve_gpu_fallback_setting",
     "resolve_provider_name",
     "save_config",
     "save_default_provider",

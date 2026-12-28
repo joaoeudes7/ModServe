@@ -77,15 +77,68 @@ def test_build_push_cmd() -> None:
     assert cpu_cmd == ["kaggle", "kernels", "push", "-p", "/tmp/stage"]
 
 
-def test_generate_server_script() -> None:
+def test_generate_server_script(capsys: pytest.CaptureFixture[str]) -> None:
     provider = KaggleProvider()
     script = provider.generate_server_script(_sample_config())
     compile(script, "<kaggle-server>", "exec")
     assert "127.0.0.1" in script
     assert "hf-xet" in script
-    assert "threading.Thread(target=_drain" in script
+    assert "threading.Thread(target=_pump" in script
+    assert "lines.get(timeout=" in script  # waits with a timeout instead of a blocking readline
+    assert "CONFIG = json.loads(" in script  # JSON stays a string until parsed: no bare true/null in Python source
     assert "UserSecretsClient" in script
     assert "<redacted>" in script
+    assert "shutil.rmtree(src_dir, ignore_errors=True)" in script
+
+    cfg_key = _sample_config()
+    cfg_key.api_key = "plain-secret-key"
+    script_key = provider.generate_server_script(cfg_key)
+    out = capsys.readouterr().out
+    assert "Warning:" in out and "MODSERVE_API_KEY" in out
+    assert "plain-secret-key" in script_key and 'CONFIG.get("api_key"' in script_key  # fallback preserved; tunnel never open by accident
+
+
+def test_token_auth_handles_oserror(tmp_path, monkeypatch) -> None:
+    import pathlib
+
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    token = tmp_path / ".kaggle" / "access_token"
+    token.parent.mkdir()
+    token.write_text("secret", encoding="utf-8")
+
+    orig_read_text = pathlib.Path.read_text
+
+    def failing_read_text(self, *args, **kwargs):
+        if self == token:
+            raise OSError("permission denied")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", failing_read_text)
+    assert KaggleProvider()._token_auth() is False
+
+
+def test_wait_for_public_url_waits_after_kill(monkeypatch) -> None:
+    import subprocess as sp
+
+    provider = KaggleProvider()
+    events: list[str] = []
+
+    class FakeProc:
+        def __init__(self, *args, **kwargs):
+            self.stdout = iter(["[kaggle] Public URL: https://abc-def.trycloudflare.com\n"])
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            events.append(f"wait:{timeout}")
+            raise sp.TimeoutExpired("kaggle", timeout or 0)
+
+    monkeypatch.setattr(type(provider.info), "find_cli", lambda self: "/usr/bin/kaggle")
+    monkeypatch.setattr(sp, "Popen", FakeProc)
+    assert provider._wait_for_public_url("alice/modserve-s1", wait_secs=10) == "https://abc-def.trycloudflare.com"
+    assert events == ["kill", "wait:5"]
 
 
 def test_unsupported_operations_print_messages(capsys: pytest.CaptureFixture[str]) -> None:
@@ -220,3 +273,58 @@ def test_cancel_deletes_only_modserve_kernel(monkeypatch) -> None:
     monkeypatch.setattr("subprocess.run", lambda cmd, **kw: calls.append(cmd))
     KaggleProvider().cancel("sess1")
     assert calls[0][-3:] == ["delete", "alice/modserve-sess1", "-y"]
+
+
+def test_run_restores_signal_handlers_on_failure_and_success(monkeypatch) -> None:
+    import signal
+    import subprocess as sp
+
+    monkeypatch.setenv("MODSERVE_CANCEL_ON_EXIT", "1")
+    provider = KaggleProvider()
+    monkeypatch.setattr(provider, "ensure_auth", lambda: True)
+    monkeypatch.setattr(provider, "_resolve_username", lambda: "alice")
+    monkeypatch.setattr(provider, "quota", lambda: None)
+    before_term = signal.getsignal(signal.SIGTERM)
+    cfg = _sample_config()
+    cfg.gpu_tier = "CPU"
+
+    monkeypatch.setattr(sp, "run", lambda cmd, **kw: sp.CompletedProcess(cmd, 1))
+    assert provider.run(cfg) == 1
+    assert signal.getsignal(signal.SIGTERM) == before_term
+
+    monkeypatch.setattr(sp, "run", lambda cmd, **kw: (_ for _ in ()).throw(RuntimeError("push boom")))
+    with pytest.raises(RuntimeError, match="push boom"):
+        provider.run(cfg)
+    assert signal.getsignal(signal.SIGTERM) == before_term
+
+
+def test_kaggle_tab_stop_during_push_deletes_the_kernel_after_it_exists(monkeypatch) -> None:
+    import signal
+    import subprocess as sp
+
+    order = []
+    provider = KaggleProvider()
+    monkeypatch.setenv("MODSERVE_CANCEL_ON_EXIT", "1")
+    monkeypatch.setattr(provider, "ensure_auth", lambda: True)
+    monkeypatch.setattr(provider, "_resolve_username", lambda: "me")
+    monkeypatch.setattr(provider, "quota", lambda: None)
+    monkeypatch.setattr(provider, "cancel", lambda sid: order.append("cancel " + sid))
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[1:3] == ["kernels", "push"]:
+            signal.raise_signal(signal.SIGTERM)
+            order.append("pushed")
+        return sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("src.providers.kaggle.subprocess.run", fake_run)
+    cfg = _sample_config()
+    cfg.sid = "ui-run-1"
+    cfg.gpu_tier = "T4"
+    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
+    try:
+        with pytest.raises(SystemExit):
+            provider.run(cfg)
+    finally:
+        signal.signal(signal.SIGTERM, before[0])
+        signal.signal(signal.SIGHUP, before[1])
+    assert order == ["pushed", "cancel ui-run-1"]

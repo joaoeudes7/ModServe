@@ -24,26 +24,20 @@ from src.cli import (
 
 
 class TestParseDuration:
-    def test_seconds(self):
-        assert parse_duration("30s") == 30
-
-    def test_minutes(self):
-        assert parse_duration("5m") == 300
-
-    def test_hours(self):
-        assert parse_duration("2h") == 7200
-
-    def test_days(self):
-        assert parse_duration("1d") == 86400
-
-    def test_plain_int(self):
-        assert parse_duration("3600") == 3600
-
-    def test_strip(self):
-        assert parse_duration("  1h  ") == 3600
-
-    def test_case_insensitive(self):
-        assert parse_duration("1H") == 3600
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("30s", 30),
+            ("5m", 300),
+            ("2h", 7200),
+            ("1d", 86400),
+            ("3600", 3600),
+            ("  1h  ", 3600),
+            ("1H", 3600),
+        ],
+    )
+    def test_valid_durations(self, raw, expected):
+        assert parse_duration(raw) == expected
 
     @pytest.mark.parametrize("value", ["0", "0s", "-1h"])
     def test_rejects_non_positive_duration(self, value):
@@ -52,89 +46,87 @@ class TestParseDuration:
 
 
 class TestFmt:
-    def test_zero(self):
-        assert fmt(0) == "00:00:00"
-
-    def test_hms(self):
-        assert fmt(3661) == "01:01:01"
-
-    def test_seconds_only(self):
-        assert fmt(59) == "00:00:59"
-
-    def test_hours_only(self):
-        assert fmt(7200) == "02:00:00"
+    @pytest.mark.parametrize(
+        ("seconds", "expected"),
+        [(0, "00:00:00"), (3661, "01:01:01"), (59, "00:00:59"), (7200, "02:00:00")],
+    )
+    def test_fmt(self, seconds, expected):
+        assert fmt(seconds) == expected
 
 
 class TestRecoverableServerErrors:
-    def test_oom_waits_for_replacement_container(self):
-        assert cli.is_recoverable_server_error("GPU out of memory (OOM)") is True
+    @pytest.mark.parametrize(
+        ("label", "expected"),
+        [
+            ("GPU out of memory (OOM)", True),
+            ("Server process killed (OOM or segfault)", True),
+            ("Modal runtime crashed", False),
+        ],
+    )
+    def test_recoverable_server_errors(self, label, expected):
+        assert cli.is_recoverable_server_error(label) is expected
 
-    def test_runner_kill_waits_for_replacement_container(self):
-        assert cli.is_recoverable_server_error("Server process killed (OOM or segfault)") is True
-
-    def test_other_runtime_error_remains_fatal(self):
-        assert cli.is_recoverable_server_error("Modal runtime crashed") is False
+    def test_specific_startup_error_beats_the_generic_runner_terminated(self):
+        log = [
+            "E llama_model_load: error loading model: unknown model architecture: 'dflash'",
+            "ERROR: engine server exited with code 1 during startup.",
+            "Runner terminated (SIGTERM), exit code: 143.",
+        ]
+        label, _line = cli.extract_errors(log)[0]
+        assert label == "Server failed to start" and not cli.is_recoverable_server_error(label)
+        assert cli.extract_errors(["Runner terminated (SIGTERM), exit code: 143."])[0][0].startswith("Server process killed")
 
 
 class TestGpuUrlName:
-    def test_known_gpu(self):
-        assert gpu_url_name("T4") == "t4"
-
-    def test_known_gpu_with_hyphen(self):
-        assert gpu_url_name("A100-80GB") == "a100_80gb"
-
-    def test_unknown_gpu(self):
-        assert gpu_url_name("Unknown-GPU") == "unknown_gpu"
+    @pytest.mark.parametrize(
+        ("gpu", "expected"),
+        [("T4", "t4"), ("A100-80GB", "a100_80gb"), ("Unknown-GPU", "unknown_gpu")],
+    )
+    def test_gpu_url_name(self, gpu, expected):
+        assert gpu_url_name(gpu) == expected
 
 
 class TestMakeUrl:
-    def test_base_url(self):
-        assert make_base_url("ws", "T4") == "https://ws--llm-t4.us-east.modal.direct"
-
-    def test_default(self):
-        assert make_url("ws", "T4", "sess1") == "https://ws--llm-t4.us-east.modal.direct?s=sess1"
-
-    def test_default_session_omits_query(self):
-        assert make_url("ws", "T4", "current") == "https://ws--llm-t4.us-east.modal.direct"
-
-    def test_suffix(self):
-        assert make_url("myws", "A100", "s2", suffix="prod") == "https://myws--llm-prod-a100.us-east.modal.direct?s=s2"
-
-    def test_api_url_default_session(self):
-        assert make_api_url("ws", "T4", "current") == "https://ws--llm-t4.us-east.modal.direct/v1/chat/completions"
-
-    def test_api_url_named_session(self):
-        assert make_api_url("ws", "T4", "blue") == "https://ws--llm-t4.us-east.modal.direct/v1/chat/completions?s=blue"
-
-    def test_dev_url_omits_session_query(self):
-        assert cli.make_dev_url("ws", "T4", "blue") == "https://ws--llm-blue-t4-dev.us-east.modal.direct"
-
-    def test_dev_api_url(self):
-        assert make_api_url("ws", "T4", "blue", dev=True) == "https://ws--llm-blue-t4-dev.us-east.modal.direct/v1/chat/completions"
-
-    def test_dev_url_combines_suffix_and_session(self):
-        assert cli.make_dev_url("ws", "L4", "blue", "prod") == "https://ws--llm-prod-blue-l4-dev.us-east.modal.direct"
+    @pytest.mark.parametrize(
+        ("actual", "expected"),
+        [
+            (make_base_url("ws", "T4"), "https://ws--llm-t4.us-east.modal.direct"),
+            (make_url("ws", "T4", "sess1"), "https://ws--llm-t4.us-east.modal.direct?s=sess1"),
+            (make_url("ws", "T4", "current"), "https://ws--llm-t4.us-east.modal.direct"),
+            (make_url("myws", "A100", "s2", suffix="prod"), "https://myws--llm-prod-a100.us-east.modal.direct?s=s2"),
+            (make_api_url("ws", "T4", "current"), "https://ws--llm-t4.us-east.modal.direct/v1/chat/completions"),
+            (make_api_url("ws", "T4", "blue"), "https://ws--llm-t4.us-east.modal.direct/v1/chat/completions?s=blue"),
+            (cli.make_dev_url("ws", "T4", "blue"), "https://ws--llm-blue-t4-dev.us-east.modal.direct"),
+            (make_api_url("ws", "T4", "blue", dev=True), "https://ws--llm-blue-t4-dev.us-east.modal.direct/v1/chat/completions"),
+            (cli.make_dev_url("ws", "L4", "blue", "prod"), "https://ws--llm-prod-blue-l4-dev.us-east.modal.direct"),
+            (
+                make_api_url_from_base("https://joaoeudes7--llm-l4-dev.us-east.modal.direct", "current"),
+                "https://joaoeudes7--llm-l4-dev.us-east.modal.direct/v1/chat/completions",
+            ),
+        ],
+    )
+    def test_url_builders(self, actual, expected):
+        assert actual == expected
 
     def test_dev_process_uses_session_specific_app(self):
         env = cli.build_modal_serve_dev_env("prod", "blue", "L4")
         assert env["MODSERVE_SUFFIX"] == "prod-blue"
 
-    def test_extract_modal_dev_base_url(self):
-        lines = [
-            "some log line",
-            "flash service endpoint for Hello => https://joaoeudes7--llm-l4-dev.us-east.modal.direct",
-        ]
-        assert extract_modal_dev_base_url(lines) == "https://joaoeudes7--llm-l4-dev.us-east.modal.direct"
-
-    def test_extract_modal_dev_base_url_modal_run(self):
-        lines = [
-            "some log line",
-            "Created Web Function URL for l4.web => https://joaoeudes7--llm-l4-web-dev.modal.run",
-        ]
-        assert extract_modal_dev_base_url(lines) == "https://joaoeudes7--llm-l4-web-dev.modal.run"
-
-    def test_make_api_url_from_real_base(self):
-        assert make_api_url_from_base("https://joaoeudes7--llm-l4-dev.us-east.modal.direct", "current") == "https://joaoeudes7--llm-l4-dev.us-east.modal.direct/v1/chat/completions"
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            (
+                "flash service endpoint for Hello => https://joaoeudes7--llm-l4-dev.us-east.modal.direct",
+                "https://joaoeudes7--llm-l4-dev.us-east.modal.direct",
+            ),
+            (
+                "Created Web Function URL for l4.web => https://joaoeudes7--llm-l4-web-dev.modal.run",
+                "https://joaoeudes7--llm-l4-web-dev.modal.run",
+            ),
+        ],
+    )
+    def test_extract_modal_dev_base_url(self, line, expected):
+        assert extract_modal_dev_base_url(["some log line", line]) == expected
 
     def test_extract_modal_run_id(self):
         lines = [
@@ -145,66 +137,59 @@ class TestMakeUrl:
 
 
 class TestRecommendGpu:
-    def test_none_params(self):
-        assert recommend_gpu(None) == "T4"
-
-    def test_tiny_model(self):
-        assert recommend_gpu(0.5) == "T4"
-
-    def test_small_model(self):
-        assert recommend_gpu(1.0) == "T4"
-
-    def test_medium_model(self):
-        assert recommend_gpu(7.0) == "T4"
-
-    def test_large_model(self):
-        assert recommend_gpu(70.0) == "A100-80GB"
-
-    def test_huge_model(self):
-        assert recommend_gpu(100.0) == "H100"
+    @pytest.mark.parametrize(
+        ("params_b", "expected"),
+        [(None, "T4"), (0.5, "T4"), (1.0, "T4"), (7.0, "T4"), (70.0, "A100-80GB"), (100.0, "H100")],
+    )
+    def test_recommend_gpu(self, params_b, expected):
+        assert recommend_gpu(params_b) == expected
 
 
 class TestCheckGpuFit:
-    def test_none_params(self):
-        ok, msg, suggestion = check_gpu_fit(None, "T4")
-        assert ok is True
-        assert msg == ""
-        assert suggestion == ""
+    @pytest.mark.parametrize(
+        ("params_b", "gpu", "expected_ok", "msg_sub", "sugg_sub"),
+        [
+            (None, "T4", True, "", ""),
+            (1.0, "Unknown", True, "", ""),
+            (1.0, "T4", True, "", ""),
+            (30.0, "T4", False, "T4", "Suggested"),
+        ],
+    )
+    def test_check_gpu_fit(self, params_b, gpu, expected_ok, msg_sub, sugg_sub):
+        ok, msg, suggestion = check_gpu_fit(params_b, gpu)
+        assert ok is expected_ok
+        assert (msg_sub in msg) if msg_sub else msg == ""
+        assert (sugg_sub in suggestion) if sugg_sub else suggestion == ""
 
-    def test_unknown_gpu(self):
-        ok, msg, suggestion = check_gpu_fit(1.0, "Unknown")
-        assert ok is True
-        assert msg == ""
-        assert suggestion == ""
+    def test_fit_checks_honour_the_requested_cache_type_for_both_params_and_files(self):
+        # 10B at 131k on a T4 (16 GB): f16 KV does not fit; turbo2 does. Both estimate paths must agree.
+        assert check_gpu_fit(10.0, "T4", ctx_size=131072, cache_type="turbo2")[0]
+        assert not check_gpu_fit(10.0, "T4", ctx_size=131072, cache_type="f16")[0]
+        assert check_gpu_fit(10.0, "T4", file_size_gb=10.0, ctx_size=131072, cache_type="turbo2")[0]
+        assert not check_gpu_fit(10.0, "T4", file_size_gb=10.0, ctx_size=131072, cache_type="f16")[0]
 
-    def test_fits(self):
-        ok, msg, suggestion = check_gpu_fit(1.0, "T4")
-        assert ok is True
-        assert msg == ""
-        assert suggestion == ""
+    def test_fit_breakdown_load_handles_zero_usable_vram(self):
+        from src.sizing import FitBreakdown
 
-    def test_does_not_fit(self):
-        ok, msg, suggestion = check_gpu_fit(30.0, "T4")
-        assert ok is False
-        assert "T4" in msg
-        assert "Suggested" in suggestion
+        zero_total = FitBreakdown(weights_gb=0.0, drafter_gb=0.0, kv_gb=0.0, overhead_gb=0.0, cache="q8_0", ctx=4096, vram_gb=0.0)
+        nonzero_total = FitBreakdown(weights_gb=1.0, drafter_gb=0.0, kv_gb=0.0, overhead_gb=0.0, cache="q8_0", ctx=4096, vram_gb=0.0)
+        assert zero_total.load == 0.0
+        assert nonzero_total.load == float("inf")
+
+    def test_resolve_gpu_tier_checks_fit_on_modal_auto_mode(self):
+        with pytest.raises(SystemExit):
+            cli.resolve_gpu_tier("", None, force=False, file_size_gb=500.0, ctx_size=16384, tiers=None)
+        gpu, _ = cli.resolve_gpu_tier("", None, force=True, file_size_gb=500.0, ctx_size=16384, tiers=None)
+        assert gpu == "H100"
 
 
 class TestGpuTiers:
-    def test_gpu_tiers_structure(self):
+    def test_gpu_tiers_structure_order_and_class_map(self):
         assert len(GPU_TIERS) == 7
         for _name, info in GPU_TIERS.items():
-            assert "vram" in info
-            assert "cost_per_hour" in info
-            assert "rank" in info
-
-    def test_gpu_tiers_ordered(self):
-        ranks = [info["rank"] for info in GPU_TIERS.values()]
-        assert ranks == [0, 1, 2, 3, 4, 5, 6]
-
-    def test_gpu_class_map(self):
-        assert len(GPU_CLASS_MAP) == 7
-        assert set(GPU_CLASS_MAP.keys()) == set(GPU_TIERS.keys())
+            assert "vram" in info and "cost_per_hour" in info and "rank" in info
+        assert [info["rank"] for info in GPU_TIERS.values()] == [0, 1, 2, 3, 4, 5, 6]
+        assert len(GPU_CLASS_MAP) == 7 and set(GPU_CLASS_MAP.keys()) == set(GPU_TIERS.keys())
 
 
 class TestCliHelpers:
@@ -218,34 +203,37 @@ class TestCliHelpers:
         with pytest.raises(ValueError, match="Unknown GPU: BAD-GPU"):
             normalize_gpu_tier("bad-gpu")
 
-    def test_resolve_model_selection_with_filename(self):
-        args = type("Args", (), {"gguf_model": "org/model:path/to/file.gguf"})()
+    @pytest.mark.parametrize(
+        ("raw", "expected_repo", "expected_file"),
+        [
+            ("org/model:path/to/file.gguf", "org/model", "path/to/file.gguf"),
+            (
+                "unsloth/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-Q2_K_XL.gguf",
+                "unsloth/GLM-4.7-Flash-GGUF",
+                "GLM-4.7-Flash-UD-Q2_K_XL.gguf",
+            ),
+            ("org/model", "org/model", ""),
+        ],
+    )
+    def test_resolve_model_selection(self, raw, expected_repo, expected_file):
+        selection = resolve_model_selection(type("Args", (), {"gguf_model": raw})())
+        assert selection.model_name == expected_repo
+        assert selection.gguf_model == expected_repo
+        assert selection.gguf_filename == expected_file
 
-        selection = resolve_model_selection(args)
+    def test_repo_without_a_file_gets_the_main_model_not_the_drafter(self, monkeypatch):
+        from src.gguf_files import GgufChoice, RepoGgufs
 
-        assert selection.model_name == "org/model"
-        assert selection.gguf_model == "org/model"
-        assert selection.gguf_filename == "path/to/file.gguf"
+        monkeypatch.setattr(
+            "src.gguf_files.list_repo_ggufs",
+            lambda repo, token=None: RepoGgufs(models=[GgufChoice("m-packed.gguf", "", 5.2)], drafters=[GgufChoice("m-draft.gguf", "", 0.2)]),
+        )
+        out = cli._with_default_file(cli.ModelSelection("o/m", "o/m", ""), "")
+        assert out.gguf_filename == "m-packed.gguf"
+        keep = cli.ModelSelection("o/m", "o/m", "x.gguf")  # an explicit file is never replaced
+        assert cli._with_default_file(keep, "") is keep
 
-    def test_resolve_model_selection_with_slash_filename(self):
-        args = type("Args", (), {"gguf_model": "unsloth/GLM-4.7-Flash-GGUF/GLM-4.7-Flash-UD-Q2_K_XL.gguf"})()
-
-        selection = resolve_model_selection(args)
-
-        assert selection.model_name == "unsloth/GLM-4.7-Flash-GGUF"
-        assert selection.gguf_model == "unsloth/GLM-4.7-Flash-GGUF"
-        assert selection.gguf_filename == "GLM-4.7-Flash-UD-Q2_K_XL.gguf"
-
-    def test_resolve_model_selection_without_filename(self):
-        args = type("Args", (), {"gguf_model": "org/model"})()
-
-        selection = resolve_model_selection(args)
-
-        assert selection.model_name == "org/model"
-        assert selection.gguf_model == "org/model"
-        assert selection.gguf_filename == ""
-
-    def test_build_session_config_preserves_payload_shape(self):
+    def test_build_session_config_preserves_payload_shape(self, turbo_default):
         args = type(
             "Args",
             (),
@@ -296,7 +284,7 @@ class TestCliHelpers:
             "cancelled": False,
         }
 
-    def test_build_session_config_default_cache_types(self):
+    def test_build_session_config_default_cache_types(self, turbo_default):
         args = type(
             "Args",
             (),
@@ -306,8 +294,8 @@ class TestCliHelpers:
                 "api_key": "",
                 "suffix": "",
                 "ctx_size": 220000,
-                "cache_type_k": "turbo4",
-                "cache_type_v": "turbo4",
+                "cache_type_k": "auto",
+                "cache_type_v": "auto",
             },
         )()
         selection = type(
@@ -323,8 +311,8 @@ class TestCliHelpers:
         config = build_session_config(args, selection, timeout_secs=3600, gpu_tier="T4", port=8080)
         payload = config.to_session_payload()
 
-        assert payload["ctk"] == "turbo4"
-        assert payload["ctv"] == "turbo4"
+        assert payload["ctk"] == "auto" or payload["ctk"] in ("turbo4", "turbo3", "turbo2", "q8_0", "q4_0", "f16")
+        assert payload["ctv"] == payload["ctk"]
 
 
 class TestMainDispatch:
@@ -344,8 +332,9 @@ class TestMainDispatch:
         assert args.gguf_model == "org/model"
         assert args.timeout == "4h"
         assert args.yes is False
-        assert args.cache_type_k == "turbo4"
-        assert args.cache_type_v == "turbo4"
+        assert args.cache_type_k == "auto"
+        assert args.cache_type_v == "auto"
+        assert args.sift is True
 
     def test_run_command_accepts_all_args(self, monkeypatch):
         called = {}
@@ -408,41 +397,112 @@ class TestMainDispatch:
 
         assert exc_info.value.code == 2
 
-    def test_run_command_sift_enabled_by_default(self, monkeypatch):
+    @pytest.mark.parametrize("subcommand,handler", [("run", "cmd_run"), ("deploy", "cmd_deploy")])
+    def test_no_sift_flag(self, monkeypatch, subcommand, handler):
         called = {}
 
-        def fake_run(args):
+        def fake_handler(args):
             called["args"] = args
 
-        monkeypatch.setattr(cli, "cmd_run", fake_run)
-        monkeypatch.setattr("sys.argv", ["modserve", "run", "--gguf-model", "org/model"])
-
-        cli.main()
-
-        assert called["args"].sift is True
-
-    def test_run_command_no_headroom_flag(self, monkeypatch):
-        called = {}
-
-        def fake_run(args):
-            called["args"] = args
-
-        monkeypatch.setattr(cli, "cmd_run", fake_run)
-        monkeypatch.setattr("sys.argv", ["modserve", "run", "--gguf-model", "org/model", "--no-sift"])
+        monkeypatch.setattr(cli, handler, fake_handler)
+        monkeypatch.setattr("sys.argv", ["modserve", subcommand, "--gguf-model", "org/model", "--no-sift"])
 
         cli.main()
 
         assert called["args"].sift is False
 
-    def test_deploy_command_no_headroom_flag(self, monkeypatch):
-        called = {}
 
-        def fake_deploy(args):
-            called["args"] = args
+def test_cmd_up_reuse_keeps_explicit_modserve_base_url(monkeypatch, tmp_path, capsys):
+    import argparse
 
-        monkeypatch.setattr(cli, "cmd_deploy", fake_deploy)
-        monkeypatch.setattr("sys.argv", ["modserve", "deploy", "--gguf-model", "org/model", "--no-sift"])
+    monkeypatch.setenv("MODSERVE_BASE_URL", "https://explicit.example/v1")
+    monkeypatch.delenv("MODSERVE_CTX_SIZE", raising=False)
+    monkeypatch.setattr(
+        cli,
+        "_find_reusable_session",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("must not override explicit MODSERVE_BASE_URL")),
+    )
+    monkeypatch.setattr(
+        cli,
+        "cmd_run",
+        lambda args: (_ for _ in ()).throw(AssertionError("must not start a new session")),
+    )
+    args = argparse.Namespace(
+        project_dir=str(tmp_path), provider="modal", model="org/m", gpu="T4",
+        timeout="1h", agent="none", session="s1", reuse=True, yes=True,
+    )
+    cli.cmd_up(args)
+    assert "https://explicit.example/v1" in capsys.readouterr().out
 
-        cli.main()
 
-        assert called["args"].sift is False
+def test_env_ctx_size_accepts_k_suffix_and_exits_friendly(monkeypatch):
+    monkeypatch.setenv("MODSERVE_CTX_SIZE", "32k")
+    assert cli._env_ctx_size() == 32000
+
+    monkeypatch.setenv("MODSERVE_CTX_SIZE", "65536")
+    assert cli._env_ctx_size() == 65536
+
+    for bad in ("garbage", "0", "-8k"):
+        monkeypatch.setenv("MODSERVE_CTX_SIZE", bad)
+        with pytest.raises(SystemExit) as exc:
+            cli._env_ctx_size()
+        assert "MODSERVE_CTX_SIZE" in str(exc.value)
+
+
+def test_context_arg_rejects_non_finite_numbers():
+    from src.tui.state import parse_context_arg
+
+    for bad in ("inf", "infk", "nan", "1e400", "-inf"):
+        assert parse_context_arg(bad) is None
+
+
+def test_up_uses_keep_alive_false_and_reads_local_session_for_external_provider(monkeypatch, tmp_path, capsys):
+    import argparse
+
+    from src import local_sessions as ls
+
+    monkeypatch.setenv("MODSERVE_LOCAL_SESSIONS_PATH", str(tmp_path / "local-sessions.json"))
+    monkeypatch.delenv("MODSERVE_BASE_URL", raising=False)
+    monkeypatch.delenv("MODSERVE_API_KEY", raising=False)
+    seen: dict[str, object] = {}
+
+    def fake_run(run_args):
+        seen["keep_alive"] = run_args.keep_alive
+        ls.save_local_session(run_args.session, {
+            "provider": "kaggle", "model_id": "org/m", "gpu": "T4",
+            "timeout": 3600, "ctx_size": 8192, "api_key": "k", "url": "https://abc.trycloudflare.com",
+        })
+
+    monkeypatch.setattr(cli, "cmd_run", fake_run)
+    args = argparse.Namespace(
+        project_dir=str(tmp_path), provider="kaggle", model="org/m", gpu="T4",
+        timeout="1h", agent="none", session="k1", reuse=False, yes=True,
+        keep=False, stop=False, no_wrap=False,
+    )
+    cli.cmd_up(args)
+    assert seen["keep_alive"] is False
+    assert "https://abc.trycloudflare.com" in capsys.readouterr().out
+
+
+def test_cmd_up_respects_modserve_provider_and_sets_new_run_args(monkeypatch, tmp_path):
+    import argparse
+
+    monkeypatch.setenv("MODSERVE_PROVIDER", "kaggle")
+    monkeypatch.setenv("MODSERVE_LOCAL_SESSIONS_PATH", str(tmp_path / "local.json"))
+    monkeypatch.delenv("MODSERVE_BASE_URL", raising=False)
+    monkeypatch.delenv("MODSERVE_API_KEY", raising=False)
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(cli, "cmd_run", lambda run_args: captured.__setitem__("args", run_args))
+    monkeypatch.setattr(cli, "get_running_session", lambda sid: None)
+    args = argparse.Namespace(
+        project_dir=str(tmp_path), provider="", model="org/m", gpu="T4",
+        timeout="1h", agent="none", session="s1", reuse=False, yes=True,
+        keep=False, stop=False, no_wrap=False,
+    )
+    cli.cmd_up(args)
+    run_args = captured["args"]
+    assert run_args.provider == "kaggle"
+    assert run_args.kv_profile == "auto"
+    assert run_args.capacity_wait == "3m"
+    assert run_args.fallback_gpu == ""

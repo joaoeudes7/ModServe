@@ -1,0 +1,22 @@
+# The part that is COMMON to every model: llama-server compiled once + the CUDA runtime libraries it links.
+#
+# Inside:      llama-server (static ggml/llama), CUDA runtime libs (from the nvidia/cuda runtime base), libcurl, libgomp.
+# NOT inside:  model weights (downloaded per run / kept in the Modal `hf-cache` volume), API keys or tokens, ModServe's own
+#              code and Python deps (Modal adds those on top of the image), the NVIDIA *driver* (the host GPU provides it)
+#              and Google Drive (that is Colab's persistent storage, not something an image can carry).
+# Built by scripts/make-image.sh from the tarball the Colab/Kaggle bootstrap cached.
+ARG BASE=nvidia/cuda:12.4.1-runtime-ubuntu22.04
+FROM ${BASE}
+
+ARG LLAMA_FORK=unknown
+ARG LLAMA_SM=unknown
+ARG LLAMA_CUDA=unknown
+LABEL org.modserve.llama.fork="${LLAMA_FORK}" org.modserve.llama.sm="${LLAMA_SM}" org.modserve.llama.cuda="${LLAMA_CUDA}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends libcurl4 libgomp1 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY llama-server /usr/local/bin/llama-server
+RUN mkdir -p /app && ln -sf /usr/local/bin/llama-server /app/llama-server
+EXPOSE 8080
+ENTRYPOINT ["llama-server"]

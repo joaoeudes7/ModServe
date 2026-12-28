@@ -674,7 +674,9 @@ source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
     { name = "modal" },
+    { name = "packaging" },
     { name = "rich" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
 [package.optional-dependencies]
@@ -689,9 +691,11 @@ tui = [
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.20" },
     { name = "modal", specifier = ">=1.0" },
+    { name = "packaging", specifier = ">=22" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "rich", specifier = ">=13.0" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=0.70" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
 ]
 provides-extras = ["dev", "tui"]
 

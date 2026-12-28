@@ -7,6 +7,8 @@ dependencies = [
     "modal>=1.0",
     "rich>=13.0",
     "huggingface-hub>=0.20",
+    "packaging>=22",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 authors = [
     {name = "ModServe"},

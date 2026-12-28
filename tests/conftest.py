@@ -133,3 +133,68 @@ def mock_hf_download(monkeypatch, tmp_path) -> Callable[[dict[str, Any] | None],
         return config_path
 
     return _make_config
+
+
+@pytest.fixture(autouse=True)
+def _no_network_for_tui(monkeypatch):
+    """TUI tests must not hit the Hugging Face API from background threads (flaky, and the event loop may be closed)."""
+    try:
+        import src.tui.app as tui_app
+    except Exception:  # textual/modal not installed in this interpreter
+        return
+    monkeypatch.setattr(tui_app, "fetch_trending_gguf_presets", lambda **kwargs: [])
+    monkeypatch.setattr(tui_app, "fetch_repo_hints", lambda *args, **kwargs: {})
+    monkeypatch.setattr(tui_app, "fetch_provider_balance", lambda name: {})
+    monkeypatch.setattr(tui_app, "modal_cached_models", lambda: set())
+    monkeypatch.setattr(tui_app, "check_cli_updates", lambda: {})
+
+
+@pytest.fixture(autouse=True)
+def _no_arch_fetch_in_tui(monkeypatch):
+    try:
+        import src.tui.app as tui_app
+    except Exception:
+        return
+    monkeypatch.setattr(tui_app.ModserveApp, "_load_arch_sets", lambda self: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_arch_lookup_in_cli(monkeypatch):
+    """`run` must not ask the Hub for the architecture during tests."""
+    import src.cli
+
+    monkeypatch.setattr(src.cli, "_warn_new_arch", lambda *a: None)
+    monkeypatch.setattr(src.cli, "_preflight", lambda *a: None)
+    monkeypatch.setattr("src.preflight.colab_balance", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_image_pin(monkeypatch):
+    """Launch tests must not ask the registry for digests (nor write the pin to the real config)."""
+    monkeypatch.setenv("MODSERVE_PIN_IMAGE", "0")
+    monkeypatch.delenv("MODSERVE_IMAGE_REF", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_local_sessions(monkeypatch, tmp_path_factory):
+    """Colab/Kaggle session records must never touch (or read) the developer's real config directory."""
+    tmp = tmp_path_factory.mktemp("local-sessions")
+    monkeypatch.setenv("MODSERVE_LOCAL_SESSIONS_PATH", str(tmp / "local-sessions.json"))
+    monkeypatch.setenv("MODSERVE_COLAB_SESSIONS_PATH", str(tmp / "colab-sessions.json"))
+
+
+@pytest.fixture
+def turbo_default(monkeypatch):
+    """The default image is upstream llama.cpp; tests about the TurboQuant path opt into it explicitly."""
+    import src.engines as engines
+    import src.providers as providers
+
+    monkeypatch.setattr(providers, "DEFAULT_DOCKER_IMAGE", providers.TURBO_CUDA_IMAGE)
+    monkeypatch.setattr(engines, "DEFAULT_DOCKER_IMAGE", providers.TURBO_CUDA_IMAGE)
+    monkeypatch.setattr(providers, "get_docker_image", lambda: providers.TURBO_CUDA_IMAGE)
+    import src.tui.app as tui_app
+    import src.tui.state as tui_state
+
+    for module in (tui_app, tui_state):
+        if hasattr(module, "DEFAULT_DOCKER_IMAGE"):
+            monkeypatch.setattr(module, "DEFAULT_DOCKER_IMAGE", providers.TURBO_CUDA_IMAGE)

@@ -26,11 +26,17 @@ kv_vol = modal.Volume.from_name("kv-cache", create_if_missing=True)
 _target = os.environ.get("MODSERVE_TARGET_CLASS", "")
 
 _INTERNAL_PORT = 9090
+_BOOT = time.time()  # container start, for the phase timings printed to the log
 _HEARTBEAT = 30
 _KILL_GRACE = 5
 _SERVER_READY_TIMEOUT = 120
+_SERVER_STARTUP_LIMIT = 1500  # model download + load can take minutes; give up only after this
+_SERVER_PROC: "subprocess.Popen | None" = None
+_SLOT_API_KEY: str = ""
 _SERVER_READY_INTERVAL = 2
 _MAX_CONCURRENT_INPUTS = 2
+_KV_SAVE_IDLE = 60  # seconds without a chat request before the slot is written to the Volume
+_SLOT_API_TIMEOUT = 120  # KV cache slot save/restore moves gigabytes on a Volume
 
 _KV_SLOT_PATH = os.environ.get("MODSERVE_SLOT_PATH", "/kv-cache")
 # Max age of a slot before it is considered stale and removed (not updated
@@ -58,16 +64,21 @@ _DEV_SPEC_DRAFT_N_MAX = "MODSERVE_SPEC_DRAFT_N_MAX"
 _DEV_EXTRA_ARGS = "MODSERVE_EXTRA_ARGS"
 
 
+def _get_session_dict(key: str) -> dict[str, Any]:
+    """Read a session record from the Modal Dict with retries for transient errors."""
+    for attempt in range(3):  # a transient Dict error must not silently drop session config
+        try:
+            return sessions.get(key, {})
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    return {}
+
+
 def _runtime_engine():
     """Engine for this container: env (dev) or the session record (deployed)."""
     key = os.environ.get(_DEV_SESSION, "current")
-    sc: dict[str, Any] = {}
-    for attempt in range(3):  # a transient Dict error must not silently select llama.cpp
-        try:
-            sc = sessions.get(key, {})
-            break
-        except Exception:
-            time.sleep(0.5 * (attempt + 1))
+    sc = _get_session_dict(key)
     return get_engine(
         os.environ.get("MODSERVE_ENGINE", "") or sc.get("engine", ""),
         cmd=os.environ.get("MODSERVE_ENGINE_CMD", "") or sc.get("engine_cmd", ""),
@@ -75,9 +86,19 @@ def _runtime_engine():
     )
 
 
+def _parse_sift_flag(sc: dict[str, Any]) -> bool:
+    raw_env = os.environ.get(_DEV_SIFT)
+    if raw_env is not None:
+        return raw_env.strip().lower() not in ("0", "false", "no", "off", "")
+    val = sc.get("sift", sc.get("headroom", True))
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() not in ("0", "false", "no", "off", "")
+
+
 def _config() -> dict[str, Any]:
     key = os.environ.get(_DEV_SESSION, "current")
-    sc = sessions.get(key, {})
+    sc = _get_session_dict(key)
     return {
         "hf": os.environ.get(_DEV_HF, sc.get("hf_token", "")),
         "key": os.environ.get(_DEV_KEY, sc.get("api_key", "")),
@@ -87,7 +108,7 @@ def _config() -> dict[str, Any]:
         "ctk": os.environ.get(_DEV_CTK, sc.get("ctk", "turbo4")),
         "ctv": os.environ.get(_DEV_CTV, sc.get("ctv", "turbo4")),
         "model": os.environ.get(_DEV_MODEL, sc.get("model_id", "Qwen/Qwen2.5-1.5B-Instruct")),
-        "sift": os.environ.get(_DEV_SIFT, sc.get("sift", sc.get("headroom", "1"))) == "1",
+        "sift": _parse_sift_flag(sc),
         "batch": int(os.environ.get(_DEV_BATCH, sc.get("batch_size", _DEFAULT_BATCH_SIZE))),
         "ubatch": int(os.environ.get(_DEV_UBATCH, sc.get("ubatch_size", _DEFAULT_UBATCH_SIZE))),
         "ngl": int(os.environ.get(_DEV_NGL, sc.get("ngl", 999))),
@@ -98,7 +119,7 @@ def _config() -> dict[str, Any]:
     }
 
 
-def _kill_all() -> None:
+def _kill_children() -> None:
     pid = os.getpid()
     try:
         subprocess.run(["pkill", "-TERM", "-P", str(pid)], capture_output=True, timeout=3)
@@ -109,9 +130,23 @@ def _kill_all() -> None:
         subprocess.run(["pkill", "-KILL", "-P", str(pid)], capture_output=True, timeout=3)
     except Exception:
         pass
+
+
+def _kill_all() -> None:
+    pid = os.getpid()
+    _kill_children()
     os.kill(pid, signal.SIGTERM)
     time.sleep(_KILL_GRACE)
     os.kill(pid, signal.SIGKILL)
+
+
+def _download_gguf(model, gguf, token):
+    """Download one GGUF (all shards of a split file first); shared implementation in gguf_files."""
+    try:
+        from gguf_files import download_gguf
+    except ImportError:
+        from src.gguf_files import download_gguf  # type: ignore[import-not-found]
+    return download_gguf(model, gguf, token)
 
 
 def _resolve_model(model: str, gguf: str, hf_token: str = "") -> str:
@@ -120,29 +155,34 @@ def _resolve_model(model: str, gguf: str, hf_token: str = "") -> str:
     if not gguf.lower().endswith(".gguf"):
         return f"{model}:{gguf}"
 
-    from huggingface_hub import hf_hub_download
     print(f"Downloading {model} ({gguf})", flush=True)
-    path = hf_hub_download(model, filename=gguf, token=hf_token or None)
+    path = _download_gguf(model, gguf, hf_token or None)
     print(f"Ready: {path}", flush=True)
     return path
 
 
 def _serve() -> "KVSlotStore | None":
     key = os.environ.get(_DEV_SESSION, "current")
-    try:
-        cfg = sessions.get(key, {})
-        if cfg.get("cancelled"):
-            cfg["cancelled"] = False
-            sessions[key] = cfg
-    except Exception:
-        pass
     c = _config()
+    global _SLOT_API_KEY
+    _SLOT_API_KEY = c["key"]
 
     if c["hf"]:
         os.environ["HF_TOKEN"] = c["hf"]
         os.environ["HUGGINGFACE_HUB_TOKEN"] = c["hf"]
 
+    _t_model = time.time()
     model = _resolve_model(c["model"], c["gguf"], c["hf"])
+    if model.split(":", 1)[0] == c["model"].split(":", 1)[0] and not model.endswith(".gguf") and not model.startswith(("/", ".", "~")):
+        try:
+            try:
+                from compat import prefetch_hf_gguf
+            except ImportError:
+                from src.compat import prefetch_hf_gguf  # type: ignore[import-not-found]
+            prefetch_hf_gguf(model, c["hf"] or None, log=lambda m: print(m, flush=True))
+        except Exception as exc:  # never block startup on the optimisation
+            print(f"[prefetch] unavailable ({type(exc).__name__})", flush=True)
+    print(f"[timing] model resolved in {time.time() - _t_model:.0f}s (boot +{time.time() - _BOOT:.0f}s)", flush=True)
 
     rt_engine = _runtime_engine()
     slot_store: KVSlotStore | None = None
@@ -151,9 +191,12 @@ def _serve() -> "KVSlotStore | None":
         slot_store.cleanup_stale()  # prune stale slots for this model on container start
 
     cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"], extra_args=c["extra_args"])
-    safe = [arg.replace(c["key"], "<redacted>") if c["key"] else arg for arg in cmd]
+    redact_key = c["key"] if len(c["key"]) >= 8 else ""
+    safe = [arg.replace(redact_key, "<redacted>") if redact_key else arg for arg in cmd]
     if "--api-key" in safe:
-        safe[safe.index("--api-key") + 1] = "<redacted>"
+        idx = safe.index("--api-key")
+        if idx + 1 < len(safe):
+            safe[idx + 1] = "<redacted>"
     print(f"Starting: {safe}", flush=True)
 
     def _check_expiry():
@@ -171,16 +214,60 @@ def _serve() -> "KVSlotStore | None":
                 ext = cfg.get("extended_until", 0)
                 if ext > expires:
                     expires = ext
+                now = time.time()
+                if now >= expires:
+                    _kill_all()
+                    break
                 remaining = max(0, int(expires - now))
-                cfg["remaining_seconds"] = remaining
-                sessions[key] = cfg
+                # Re-read right before writing so concurrent CLI updates aren't clobbered.
+                latest = dict(sessions.get(key, {}) or {})
+                if latest.get("cancelled"):
+                    _kill_all()
+                    break
+                latest_ext = latest.get("extended_until", 0)
+                if latest_ext > expires:
+                    expires = latest_ext
+                    remaining = max(0, int(expires - now))
+                latest["remaining_seconds"] = remaining
+                latest["expires_at"] = expires  # `modserve extend` adds to this deadline
+                sessions[key] = latest
             except Exception:
                 pass
             time.sleep(min(_HEARTBEAT, max(0.1, expires - time.time())))
     threading.Thread(target=_check_expiry, daemon=True).start()
 
-    subprocess.Popen(cmd)
+    global _SERVER_PROC
+    _SERVER_PROC = subprocess.Popen(cmd)
     return slot_store
+
+
+# Modal containers do not inherit the launcher's shell: what the module needs to rebuild itself there
+# (which session, app, class and image) has to be sent along explicitly.
+_FORWARDED_ENV = (
+    "MODSERVE_SUFFIX", "MODSERVE_TARGET_CLASS", "MODSERVE_IMAGE", "MODSERVE_IMAGE_REF", "MODSERVE_DORY2_IMAGE",
+    "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD", "MODSERVE_ENGINE_HEALTH", "MODSERVE_SLOT_TTL", "MODSERVE_CACHE_RAM",
+)
+
+
+def _container_env() -> dict[str, str]:
+    env = {name: os.environ[name] for name in _FORWARDED_ENV if os.environ.get(name)}
+    env[_DEV_SESSION] = os.environ.get(_DEV_SESSION) or "current"  # never empty: same dependencies on both sides
+    return env
+
+
+def _session_refusal() -> str:
+    """Why this container must not serve ('' = serve). Refuses missing/cancelled records so a container
+    never boots with the default model and no API key, but fails open on transient Dict errors."""
+    key = os.environ.get(_DEV_SESSION, "current")
+    try:
+        record = sessions.get(key)
+    except Exception:
+        return ""  # transient Dict error: keep the previous behaviour
+    if record is None and not os.environ.get(_DEV_MODEL):
+        return f"session '{key}' not found"
+    if record and record.get("cancelled"):
+        return f"session '{key}' was cancelled"
+    return ""
 
 
 def _fn_defaults(_gpu_tier: str) -> dict:
@@ -195,6 +282,7 @@ def _fn_defaults(_gpu_tier: str) -> dict:
         timeout = max(timeout, int(ext - time.time()))
     return dict(
         image=engine.image(),
+        env=_container_env(),
         volumes={
             "/root/.cache/huggingface": hf_vol,
             "/kv-cache": kv_vol,
@@ -209,9 +297,9 @@ def _fn_defaults(_gpu_tier: str) -> dict:
 class KVSlotStore:
     """Persist llama.cpp KV cache slots on the kv-cache Volume.
 
-    Slot files live under ``{base_dir}/{model_key}/{session}.bin`` so slots are
-    namespaced per model and per session, aligned with the image's llama-server
-    ``--slot-save-path`` support. Stale slots (older than the TTL) are treated
+    Slot files are ``{base_dir}/{model_key}@{session}.bin``, namespaced per model
+    and per session. They are flat because llama-server rejects a ``filename``
+    with a path separator: it only takes a name inside ``--slot-save-path``. Stale slots (older than the TTL) are treated
     as missing and cleaned up so the Volume does not grow unboundedly.
 
     ``volume`` is the Modal Volume mounted at ``base_dir``. When provided,
@@ -233,8 +321,13 @@ class KVSlotStore:
         self.session_id = session_id
         self.ttl_seconds = ttl_seconds
         self.volume = volume
-        self.model_dir = os.path.join(base_dir, _sanitize_slot_component(model_id))
-        self.slot_path = os.path.join(self.model_dir, f"{_sanitize_slot_component(session_id)}.bin")
+        self._lock = threading.Lock()
+        self._state = threading.Lock()
+        self._active = 0
+        self._dirty = False
+        self._last_chat = 0.0
+        self.prefix = f"{_sanitize_slot_component(model_id)[:150]}@"  # "@" never survives sanitizing
+        self.slot_path = os.path.join(base_dir, f"{self.prefix}{_sanitize_slot_component(session_id)[:90]}.bin")
 
     def _commit(self) -> None:
         if self.volume is not None:
@@ -244,7 +337,7 @@ class KVSlotStore:
                 pass
 
     def _ensure_dir(self) -> None:
-        os.makedirs(self.model_dir, exist_ok=True)
+        os.makedirs(self.base_dir, exist_ok=True)
 
     def _session_active(self, now: float | None = None) -> bool:
         """A session counts as active while it has been extended into the future.
@@ -265,17 +358,17 @@ class KVSlotStore:
         return self._session_active(now)
 
     def cleanup_stale(self, now: float | None = None) -> None:
-        if not os.path.isdir(self.model_dir):
+        if not os.path.isdir(self.base_dir):
             return
         now = time.time() if now is None else now
         removed = False
-        for name in os.listdir(self.model_dir):
-            path = os.path.join(self.model_dir, name)
-            if not os.path.isfile(path):
+        for name in os.listdir(self.base_dir):
+            path = os.path.join(self.base_dir, name)
+            if not name.startswith(self.prefix) or not os.path.isfile(path):
                 continue
             if now - os.path.getmtime(path) <= self.ttl_seconds:
                 continue
-            if _slot_session_active(name, now):
+            if _slot_session_active(name[len(self.prefix):], now):
                 continue
             try:
                 os.remove(path)
@@ -290,23 +383,52 @@ class KVSlotStore:
         """Restore the slot if a fresh snapshot exists. Returns whether a restore happened."""
         if not self.is_fresh():
             return False
-        try:
-            self._ensure_dir()
-            _slot_api_post(self.slot_path, "restore")
-            return True
-        except Exception as exc:
-            print(f"kv-slot: restore failed ({exc}), continuing cold", flush=True)
-            return False
+        with self._lock:
+            try:
+                self._ensure_dir()
+                _slot_api_post(self.slot_path, "restore")
+                return True
+            except Exception as exc:
+                print(f"kv-slot: restore failed ({exc}), continuing cold", flush=True)
+                return False
 
-    def save(self) -> bool:
+    def chat_started(self) -> None:
+        with self._state:
+            self._active += 1
+
+    def chat_finished(self, now: float | None = None) -> None:
+        with self._state:
+            self._active = max(0, self._active - 1)
+            self._dirty = True
+            self._last_chat = time.time() if now is None else now
+
+    def save_if_idle(self, now: float | None = None, idle: float = _KV_SAVE_IDLE) -> bool:
+        """Write the slot once the conversation pauses: a save moves gigabytes, too much for every reply."""
+        now = time.time() if now is None else now
+        with self._state:
+            if not self._dirty or self._active or now - self._last_chat < idle:
+                return False
+            self._dirty = False
+        if self.save(blocking=False):
+            return True
+        with self._state:
+            self._dirty = True
+        return False
+
+    def save(self, blocking: bool = True) -> bool:
+        if not self._lock.acquire(blocking=blocking):
+            return False
         try:
             self._ensure_dir()
-            _slot_api_post(self.slot_path, "save")
+            slot = _main_slot()
+            _slot_api_post(self.slot_path, "save", **({"slot": slot} if slot else {}))
             self._commit()
             return True
         except Exception as exc:
             print(f"kv-slot: save failed ({exc})", flush=True)
             return False
+        finally:
+            self._lock.release()
 
 
 def _sanitize_slot_component(value: str) -> str:
@@ -338,18 +460,36 @@ def _slot_session_active(filename: str, now: float | None = None) -> bool:
     return _is_session_active(session_id, now)
 
 
-def _slot_api_post(slot_path: str, action: str) -> None:
-    """POST a save/restore action to slot 0 on the local llama-server."""
+def _main_slot() -> int:
+    """The slot holding the longest prompt: side requests (titles, summaries) must not replace the conversation."""
     import urllib.request
 
-    payload = json.dumps({"filename": slot_path}).encode()
+    headers = {"Authorization": f"Bearer {_SLOT_API_KEY}"} if _SLOT_API_KEY else {}
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{_INTERNAL_PORT}/slots", headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            slots = json.loads(resp.read())
+        return int(max(slots, key=lambda s: s.get("n_prompt_tokens", 0))["id"])
+    except Exception:
+        return 0
+
+
+def _slot_api_post(slot_path: str, action: str, api_key: str = "", slot: int = 0) -> None:
+    """POST a save/restore action to one slot of the local llama-server."""
+    import urllib.request
+
+    payload = json.dumps({"filename": os.path.basename(slot_path)}).encode()
+    headers = {"Content-Type": "application/json"}
+    token = api_key or _SLOT_API_KEY
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
-        f"http://127.0.0.1:{_INTERNAL_PORT}/slots/0?action={action}",
+        f"http://127.0.0.1:{_INTERNAL_PORT}/slots/{slot}?action={action}",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=_SLOT_API_TIMEOUT) as resp:
         resp.read()
 
 
@@ -363,13 +503,30 @@ class _S:
     @modal.enter()
     def _start(self):
         import httpx
+        self._refusal = _session_refusal()
+        if self._refusal:
+            print(f"Not starting the model server: {self._refusal}", flush=True)
+            return
         self._slot_store = _serve()
         self._client = httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{_INTERNAL_PORT}",
             timeout=httpx.Timeout(None, connect=10),
         )
-        threading.Thread(target=self._init_sift, daemon=True).start()
+        if _config()["sift"]:
+            threading.Thread(target=self._init_sift, daemon=True).start()
+        else:
+            self._sift_ready = True
         threading.Thread(target=self._wait_for_server, daemon=True).start()
+        if self._slot_store is not None:
+            threading.Thread(target=self._save_when_idle, daemon=True).start()
+
+    def _save_when_idle(self) -> None:
+        while True:
+            time.sleep(5)
+            try:
+                self._slot_store.save_if_idle()
+            except Exception as exc:
+                print(f"kv-slot: idle save error ({exc})", flush=True)
 
     def _init_sift(self):
         try:
@@ -388,20 +545,36 @@ class _S:
         return f"http://127.0.0.1:{_INTERNAL_PORT}{self._engine_obj.health_path}"
 
     def _wait_for_server(self):
-        deadline = time.time() + _SERVER_READY_TIMEOUT
-        while time.time() < deadline:
+        import urllib.request
+        from urllib.error import URLError
+
+        started = time.time()
+        last_note = started
+        while time.time() - started < _SERVER_STARTUP_LIMIT:
+            proc = _SERVER_PROC
+            if proc is not None and proc.poll() is not None:
+                # llama-server died (e.g. unknown model architecture): fail fast instead of
+                # idling on a paid GPU until the session times out.
+                print(
+                    f"ERROR: engine server exited with code {proc.returncode} during startup. "
+                    "The log above says why; an unsupported architecture or flag means this image's llama.cpp is too old.",
+                    flush=True,
+                )
+                _kill_all()
+                return
             try:
-                import urllib.request
-                from urllib.error import URLError
                 urllib.request.urlopen(self._health_url(), timeout=5)
                 self._server_ready = True
-                print(f"{self._engine_obj.name} server ready", flush=True)
+                print(f"{self._engine_obj.name} server ready ([timing] boot +{time.time() - _BOOT:.0f}s)", flush=True)
                 self._restore_slot_once()
                 self._watch_server()
                 return
             except (URLError, OSError):
+                if time.time() - last_note >= 60:
+                    last_note = time.time()
+                    print(f"[timing] waiting for engine server… {time.time() - started:.0f}s (downloading/loading model)", flush=True)
                 time.sleep(_SERVER_READY_INTERVAL)
-        print("Warning: engine server did not respond within timeout", flush=True)
+        print("Warning: engine server did not respond within the startup limit", flush=True)
 
     def _restore_slot_once(self) -> None:
         """Load the session's KV slot into this container once, at boot.
@@ -423,6 +596,15 @@ class _S:
         def loop():
             while True:
                 time.sleep(_SERVER_READY_INTERVAL)
+                proc = _SERVER_PROC
+                if proc is not None and proc.poll() is not None:
+                    self._server_ready = False
+                    print(
+                        f"ERROR: engine server exited permanently with code {proc.returncode}; shutting down container",
+                        flush=True,
+                    )
+                    _kill_all()
+                    return
                 try:
                     import urllib.request
                     from urllib.error import URLError
@@ -462,7 +644,7 @@ class _S:
                 loop.close()
             except Exception:
                 pass
-        _kill_all()
+        _kill_children()
 
     @modal.asgi_app()
     def web(self):
@@ -472,13 +654,14 @@ class _S:
         from starlette.responses import JSONResponse, StreamingResponse
         from starlette.routing import Route
 
-        _sift_enabled = os.environ.get(_DEV_SIFT, "1") == "1"
+        _cfg = _config()
+        _sift_enabled = bool(_cfg["sift"])
         _sift_cache: dict[str, str] = {}
         _SIFT_MIN_LEN = 200
         _SIFT_MAX_CACHE = 64
         _sift_lock = threading.Lock()
         _SIFT_KEEP_LAST = 10
-        _SIFT_MAX_CHARS = 80000
+        _SIFT_MAX_CHARS = max(80000, int(_cfg.get("ctx", 80000)) * 2)
         _SIFT_MIN_MSGS = 3
         _SIFT_MIN_WORDS = 3
 
@@ -507,8 +690,19 @@ class _S:
                 if not messages or not isinstance(messages, list):
                     return raw
 
-                total_chars = sum(len(m.get("content", "")) for m in messages if isinstance(m.get("content"), str))
-                if total_chars > _SIFT_MAX_CHARS and len(messages) > _SIFT_MIN_MSGS:
+                has_tools = any(
+                    m.get("role") == "tool" or bool(m.get("tool_calls"))
+                    for m in messages if isinstance(m, dict)
+                )
+                total_chars = sum(
+                    len(m["content"])
+                    for m in messages
+                    if isinstance(m, dict) and isinstance(m.get("content"), str)
+                )
+                if total_chars <= _SIFT_MAX_CHARS:  # it fits: rewriting history would only discard the prompt cache
+                    return raw
+                windowed = False
+                if not has_tools and len(messages) > _SIFT_MIN_MSGS:
                     last_user = next(
                         (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
                         None,
@@ -517,8 +711,10 @@ class _S:
                         return raw
                     current = messages[last_user:]
                     prior = messages[:last_user]
+                    system_msgs = [m for m in prior if m.get("role") in ("system", "developer")]
+                    history = [m for m in prior if m.get("role") not in ("system", "developer")]
                     substantive = [
-                        m for m in prior
+                        m for m in history
                         if isinstance(m.get("content"), str)
                         and len(m.get("content", "").split()) > _SIFT_MIN_WORDS
                     ]
@@ -528,17 +724,26 @@ class _S:
                         for m in recent if isinstance(m.get("content"), str)
                     )
                     summary = await asyncio.to_thread(self._sift, recent_text) if recent_text else ""
-                    messages[:] = [{"role": "system", "content": f"Resumo das últimas mensagens:\n{summary}"}] + current
-                    print(
-                        f"context-sift: sliding window {len(messages)} msgs, "
-                        f"{len(recent)} recent msgs summarized",
-                        flush=True,
-                    )
+                    summary_msg = [{"role": "system", "content": f"Summary of earlier conversation:\n{summary}"}] if summary else []
+                    new_messages = system_msgs + summary_msg + current
+                    if new_messages != messages:
+                        messages[:] = new_messages
+                        windowed = True
+                        print(
+                            f"context-sift: sliding window {len(messages)} msgs, "
+                            f"{len(recent)} recent msgs summarized",
+                            flush=True,
+                        )
 
                 total_saved = 0
-                for msg in messages:
+                current_turn = next(
+                    (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), 0
+                )
+                for msg in messages[:current_turn]:
                     content = msg.get("content", "")
-                    if not isinstance(content, str) or len(content) < _SIFT_MIN_LEN:
+                    if msg.get("role") not in ("user", "assistant"):  # system prompts and tool output stay verbatim
+                        continue
+                    if not isinstance(content, str) or len(content) < _SIFT_MIN_LEN or "```" in content:
                         continue
 
                     original_len = len(content)
@@ -547,6 +752,9 @@ class _S:
                     if saved > 0:
                         msg["content"] = compressed
                         total_saved += saved
+
+                if not windowed and total_saved == 0:
+                    return raw
 
                 if total_saved > 0:
                     compressed_count = sum(
@@ -566,6 +774,10 @@ class _S:
                 return raw
 
         async def proxy(request: Request):
+            refusal = getattr(self, "_refusal", "")
+            if refusal:
+                return JSONResponse({"error": {"message": refusal, "type": "session_closed"}}, status_code=410)
+
             if not self._server_ready:
                 deadline = time.time() + _SERVER_READY_TIMEOUT
                 while time.time() < deadline and not self._server_ready:
@@ -594,6 +806,9 @@ class _S:
                 if k.lower() not in ("host", "content-length", "transfer-encoding")
             }
 
+            if slot_store is not None:
+                slot_store.chat_started()
+
             try:
                 req = self._client.build_request(
                     request.method,
@@ -604,6 +819,8 @@ class _S:
                 )
                 resp = await self._client.send(req, stream=True)
             except Exception as exc:
+                if slot_store is not None:
+                    slot_store.chat_finished()
                 print(f"proxy error: {exc}", flush=True)
                 err_msg = str(exc)
                 if "refused" in err_msg.lower() or "closed" in err_msg.lower() or "reset" in err_msg.lower():
@@ -624,16 +841,12 @@ class _S:
                         yield chunk
                 finally:
                     await resp.aclose()
-                    # Persist the updated KV slot after the response completes.
-                    if slot_store is not None:
-                        try:
-                            await asyncio.to_thread(slot_store.save)
-                        except Exception:
-                            pass
+                    if slot_store is not None:  # saved later, when idle
+                        slot_store.chat_finished()
 
             resp_headers = {
                 k: v for k, v in resp.headers.items()
-                if k.lower() not in ("transfer-encoding",)
+                if k.lower() not in ("transfer-encoding", "content-length", "content-encoding")
             }
             return StreamingResponse(
                 stream(),

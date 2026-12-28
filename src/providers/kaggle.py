@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
@@ -12,7 +14,9 @@ import time
 import webbrowser
 from typing import Any
 
-from . import ProviderInfo, machine_tier
+from . import ProviderInfo, load_config, machine_tier
+from .binary_cache import BINARY_CACHE_SNIPPET, fork_for_model
+from .remote_common import REMOTE_COMMON_SNIPPET
 
 KAGGLE_GPU_TIERS: dict[str, dict[str, Any]] = {
     "CPU": machine_tier("CPU", vram=30, cu_per_hour=0.0),  # Kaggle CPU kernels have 30 GB RAM
@@ -36,11 +40,13 @@ KAGGLE_INFO = ProviderInfo(
     gpu_tiers=KAGGLE_GPU_TIERS,
     cost_unit="free",
     external_runner=True,
+    max_timeout_secs=12 * 3600,
     login_cmd=("kaggle", "auth", "login"),
     pip_package="kaggle",
 )
 
 _KAGGLE_SERVER_SCRIPT_TEMPLATE = """\
+import json
 import os
 import re
 import shlex
@@ -51,7 +57,10 @@ import threading
 import time
 import urllib.request
 
-CONFIG = __CONFIG_JSON__
+CONFIG = json.loads(__CONFIG_JSON__)
+TAG = "kaggle"
+__BINARY_CACHE__
+__REMOTE_COMMON__
 
 
 def _get_secret(name):
@@ -65,43 +74,40 @@ def _get_secret(name):
     return os.environ.get(name, "")
 
 
-def _ensure_packages():
-    pkgs = ["huggingface-hub", "hf-xet"]
-    os.environ.setdefault("HF_XET_ENABLE", "1")
-    os.environ.setdefault("HF_HUB_ENABLE_XET", "1")
-    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", *pkgs],
-        check=True,
-    )
-
-
 def _find_or_install_llama_server():
-    existing = shutil.which("llama-server")
+    target = "/kaggle/working/llama-server"
+    existing = reusable_binary(target)
     if existing:
         return existing
-    src_dir = "/kaggle/working/llama.cpp"
-    binary = os.path.join(src_dir, "build", "bin", "llama-server")
-    if os.path.isfile(binary):
-        return binary
+    cached = resolve_prebuilt(target)
+    if cached:
+        return cached
+    fork, cap, cuda, _name = bc_key()
+    repo, ref = _FORKS[fork]
+    src_dir = "/kaggle/working/llama.cpp-" + fork
     print("[kaggle] llama-server not found; building llama.cpp from source (CUDA, ~10 min)...", flush=True)
-    if not os.path.isdir(src_dir):
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp", src_dir],
-            check=True,
-        )
-    cuda = "ON" if shutil.which("nvidia-smi") else "OFF"
+    shutil.rmtree(src_dir, ignore_errors=True)
+    subprocess.run(["git", "clone", "--depth", "1", "--branch", ref, repo, src_dir], check=True)
+    cuda_flag = "ON" if shutil.which("nvidia-smi") else "OFF"
+    # static ggml/llama: one self-contained file, so it can be cached and reused on another VM
+    subprocess.run(["apt-get", "install", "-y", "-qq", "ninja-build", "libcurl4-openssl-dev"], check=False)
+    has_curl = any(os.path.exists(p) for p in ("/usr/include/x86_64-linux-gnu/curl/curl.h", "/usr/include/curl/curl.h"))
+    generator = ["-G", "Ninja"] if shutil.which("ninja") else []
     subprocess.run(
-        ["cmake", "-S", src_dir, "-B", os.path.join(src_dir, "build"),
-         f"-DGGML_CUDA={cuda}", "-DCMAKE_CUDA_ARCHITECTURES=75", "-DLLAMA_CURL=OFF", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "-S", src_dir, "-B", os.path.join(src_dir, "build"), "-DGGML_CUDA=" + cuda_flag,
+         "-DCMAKE_CUDA_ARCHITECTURES=" + (cap or "75"), "-DLLAMA_CURL=" + ("ON" if has_curl else "OFF"),
+         "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_BUILD_TYPE=Release",
+         "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", *generator],
         check=True,
     )
     subprocess.run(
         ["cmake", "--build", os.path.join(src_dir, "build"), "--target", "llama-server", "-j", str(os.cpu_count() or 2)],
         check=True,
     )
-    return binary
+    subprocess.run(["install", "-m755", os.path.join(src_dir, "build", "bin", "llama-server"), target], check=True)
+    stamp_binary_fork(target, fork)
+    publish_cached_binary(target)
+    return target
 
 
 def _resolve_model(cfg):
@@ -114,124 +120,19 @@ def _resolve_model(cfg):
         return f"{model}:{gguf}"
     from huggingface_hub import hf_hub_download
     print(f"[kaggle] Downloading {model} ({gguf})...", flush=True)
-    path = hf_hub_download(model, filename=gguf, token=token)
+    path = _download_gguf(model, gguf, token)
     print(f"[kaggle] Ready: {path}", flush=True)
     return path
 
 
-def _build_llama_cmd(binary, model, cfg):
-    is_local = model.startswith(("/", ".", "~"))
-    cmd = [
-        binary,
-        "--host", "127.0.0.1",
-        "--port", str(cfg["port"]),
-        "--n-gpu-layers", str(cfg["ngl"]),
-        "--ctx-size", str(cfg["ctx_size"]),
-        "--batch-size", str(cfg["batch_size"]),
-        "--ubatch-size", str(cfg["ubatch_size"]),
-        "--cache-type-k", cfg["ctk"],
-        "--cache-type-v", cfg["ctv"],
-        "--flash-attn", "on",
-    ]
-    if is_local or model.startswith("hf://"):
-        cmd += ["--model", model]
-    else:
-        cmd += ["-hf", model]
-    if cfg.get("dflash_model"):
-        cmd += ["-hfd", cfg["dflash_model"], "--spec-draft-n-max", str(cfg["spec_draft_n_max"])]
-    if cfg.get("spec_type"):
-        cmd += ["--spec-type", cfg["spec_type"]]
-    api_key = _get_secret("MODSERVE_API_KEY")
-    if api_key:
-        cmd += ["--api-key", api_key]
-    cmd += shlex.split(cfg.get("extra_args", ""))
-    return cmd
-
-
-def _start_cloudflared(port):
-    cf = shutil.which("cloudflared")
-    if not cf:
-        subprocess.run(
-            ["bash", "-lc",
-             "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared"],
-            check=False,
-        )
-        cf = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
-    if not os.path.isfile(cf):
-        return None, None
-    proc = subprocess.Popen(
-        [cf, "tunnel", "--url", f"http://127.0.0.1:{port}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    deadline = time.time() + 30
-    url = None
-    while time.time() < deadline and proc.poll() is None:
-        line = proc.stdout.readline() if proc.stdout else ""
-        if not line:
-            time.sleep(0.2)
-            continue
-        match = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", line)
-        if match:
-            url = match.group(0)
-            break
-    if proc.stdout is not None:
-        def _drain(stream):
-            for _ in stream:
-                pass
-        threading.Thread(target=_drain, args=(proc.stdout,), daemon=True).start()
-    return proc, url
-
-
-def _wait_health(port, server=None, timeout=120):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if server is not None and server.poll() is not None:
-            return False
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as r:
-                if r.status == 200:
-                    return True
-        except Exception:
-            time.sleep(2)
-    return False
-
-
 def main():
+    token = _get_secret("HF_TOKEN")
+    if token:  # llama-server, the draft download and the private bin_repo all read it from the environment
+        os.environ["HF_TOKEN"] = token
     _ensure_packages()
     binary = _find_or_install_llama_server()
     model = _resolve_model(CONFIG)
-    cmd = _build_llama_cmd(binary, model, CONFIG)
-    safe = list(cmd)
-    if "--api-key" in safe:
-        safe[safe.index("--api-key") + 1] = "<redacted>"
-    print(f"[kaggle] Starting: {safe}", flush=True)
-    server = subprocess.Popen(cmd)
-    tunnel = None
-    try:
-        if _wait_health(CONFIG["port"], server=server):
-            print(f"[kaggle] llama-server ready on port {CONFIG['port']}", flush=True)
-        elif server.poll() is not None:
-            print(f"[kaggle] llama-server exited early with code {server.returncode}", flush=True)
-            return
-        else:
-            print("[kaggle] Warning: health check timed out", flush=True)
-        tunnel, public_url = _start_cloudflared(CONFIG["port"])
-        if public_url:
-            print(f"[kaggle] Public URL: {public_url}", flush=True)
-            print(f"[kaggle] OpenAI API: {public_url}/v1/chat/completions", flush=True)
-        else:
-            print(f"[kaggle] Local endpoint only: http://127.0.0.1:{CONFIG['port']}", flush=True)
-        deadline = time.time() + CONFIG["timeout"]
-        while time.time() < deadline and server.poll() is None:
-            time.sleep(5)
-    finally:
-        if tunnel is not None:
-            tunnel.terminate()
-        if server.poll() is None:
-            server.terminate()
-
+    serve("kaggle", binary, model, CONFIG, _get_secret("MODSERVE_API_KEY") or CONFIG.get("api_key", ""))
 
 if __name__ == "__main__":
     main()
@@ -318,7 +219,12 @@ class KaggleProvider:
         if os.environ.get("KAGGLE_API_TOKEN", "").strip():
             return True
         token = self._kaggle_json_path().parent / "access_token"
-        return token.is_file() and bool(token.read_text(encoding="utf-8", errors="ignore").strip())
+        if not token.is_file():
+            return False
+        try:
+            return bool(token.read_text(encoding="utf-8", errors="ignore").strip())
+        except OSError:
+            return False
 
     def _cli_config(self) -> str | None:
         """`kaggle config view` output when the CLI is authenticated (OAuth cache included), else None.
@@ -448,6 +354,12 @@ class KaggleProvider:
         return cmd
 
     def generate_server_script(self, config: Any) -> str:
+        api_key = getattr(config, "api_key", "")
+        if api_key:
+            print(
+                "  Warning: embedding api_key in plain text in the pushed Kaggle server.py "
+                "(private kernel fallback). Prefer a Kaggle Secret named MODSERVE_API_KEY."
+            )
         payload = {
             "model_id": config.model_id,
             "gguf_filename": config.gguf_filename,
@@ -463,8 +375,12 @@ class KaggleProvider:
             "spec_draft_n_max": config.spec_draft_n_max,
             "extra_args": config.extra_args,
             "timeout": config.timeout_secs,
+            "fork": fork_for_model(config.model_id),
+            "bin_repo": os.environ.get("MODSERVE_BIN_REPO") or str(load_config().get("bin_repo") or ""),
+            "llama_build": os.environ.get("MODSERVE_LLAMA_BUILD") or str(load_config().get("llama_build") or ""),
+            "api_key": api_key,  # the kernel is private (is_private); without this the public tunnel would have no key
         }
-        return _KAGGLE_SERVER_SCRIPT_TEMPLATE.replace("__CONFIG_JSON__", json.dumps(payload, indent=2))
+        return _KAGGLE_SERVER_SCRIPT_TEMPLATE.replace("__BINARY_CACHE__", BINARY_CACHE_SNIPPET).replace("__REMOTE_COMMON__", REMOTE_COMMON_SNIPPET).replace("__CONFIG_JSON__", repr(json.dumps(payload)))
 
     def run(self, config: Any, keep_alive: bool = False) -> int:
         if not self.ensure_auth():
@@ -492,36 +408,90 @@ class KaggleProvider:
                     print(f"  Re-run with --timeout {max(1, int(quota['remaining'] * 60))}m or less.")
                     return 1
 
+        if getattr(config, "hf_token", ""):
+            print("  Note: your local HF token is not sent to Kaggle. Private/gated models need a Kaggle Secret named HF_TOKEN.")
+
         metadata = self.build_metadata(config.sid, username, config.gpu_tier)
         script_source = self.generate_server_script(config)
 
-        with tempfile.TemporaryDirectory(prefix="modserve_kaggle_") as staging_dir:
-            meta_path = pathlib.Path(staging_dir) / "kernel-metadata.json"
-            script_path = pathlib.Path(staging_dir) / "server.py"
-            meta_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-            script_path.write_text(script_source, encoding="utf-8")
+        # Run from a TUI tab, this command owns the kernel: stopping the tab deletes it. From a shell it outlives us.
+        owned = os.environ.get("MODSERVE_CANCEL_ON_EXIT") == "1"
+        pushing, asked_to_stop = True, False
 
-            push_cmd = self.build_push_cmd(staging_dir, config.gpu_tier) + ["-t", str(config.timeout_secs)]
-            print(f"  Pushing Kaggle kernel 'modserve-{config.sid}' ({config.gpu_tier})...")
-            print(f"  $ {' '.join(shlex.quote(p) for p in push_cmd)}")
-            result = subprocess.run(push_cmd, env=self._cli_env())
-            if result.returncode != 0:
-                print("  Failed to push Kaggle kernel.")
-                return result.returncode
+        def _cancel_and_exit() -> None:
+            for sig in previous:
+                signal.signal(sig, signal.SIG_IGN)
+            self.cancel(config.sid)
+            raise SystemExit(143)
 
-        self.invalidate()  # quota changed
-        kernel_url = f"https://www.kaggle.com/code/{username}/modserve-{config.sid}"
-        print(f"  Kernel URL: {kernel_url}")
-        # same output shape as Modal/Colab: the endpoint, once the tunnel is up
-        public = self._wait_for_public_url(f"{username}/modserve-{config.sid}")
-        if public:
-            print(f"  URL:  {public}")
-            print(f"  API:  {public}/v1/chat/completions")
-        else:
-            print("  Endpoint not ready yet (the first llama.cpp build can take ~10 min).")
-            print(f"  Follow it with: kaggle kernels logs -f {username}/modserve-{config.sid}")
-        print(f"  Open in browser: modserve open --provider kaggle --session {config.sid}")
-        return 0
+        def _on_stop(sig: int, frame: Any) -> None:
+            nonlocal asked_to_stop
+            del sig, frame
+            if pushing:  # cancel only once the kernel exists
+                asked_to_stop = True
+                return
+            _cancel_and_exit()
+
+        previous = {
+            getattr(signal, n): signal.getsignal(getattr(signal, n))
+            for n in ("SIGTERM", "SIGHUP") if owned and hasattr(signal, n)
+        }
+        for sig in previous:
+            signal.signal(sig, _on_stop)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="modserve_kaggle_") as staging_dir:
+                meta_path = pathlib.Path(staging_dir) / "kernel-metadata.json"
+                script_path = pathlib.Path(staging_dir) / "server.py"
+                meta_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+                script_path.write_text(script_source, encoding="utf-8")
+
+                push_cmd = self.build_push_cmd(staging_dir, config.gpu_tier) + ["-t", str(config.timeout_secs)]
+                print(f"  Pushing Kaggle kernel 'modserve-{config.sid}' ({config.gpu_tier})...")
+                print(f"  $ {' '.join(shlex.quote(p) for p in push_cmd)}")
+                result = subprocess.run(push_cmd, env=self._cli_env())
+                if result.returncode != 0:
+                    print("  Failed to push Kaggle kernel.")
+                    return result.returncode
+
+            pushing = False
+            if asked_to_stop:
+                _cancel_and_exit()
+            self.invalidate()  # quota changed
+            kernel_url = f"https://www.kaggle.com/code/{username}/modserve-{config.sid}"
+            print(f"  Kernel URL: {kernel_url}")
+            # same output shape as Modal/Colab: the endpoint, once the tunnel is up
+            public = self._wait_for_public_url(f"{username}/modserve-{config.sid}")
+            if not public and self._kernel_failed(f"{username}/modserve-{config.sid}"):
+                print(f"  The Kaggle kernel failed. See: kaggle kernels logs {username}/modserve-{config.sid}")
+                return 1
+            from src.local_sessions import save_local_session
+
+            save_local_session(config.sid, {  # the kernel keeps running after this command: no pid, expires with its timeout
+                "provider": "kaggle", "model_id": config.model_id, "gpu": config.gpu_tier, "timeout": config.timeout_secs,
+                "ctx_size": config.ctx_size, "api_key": config.api_key, "url": public, "suffix": "",
+            })
+            if public:
+                print(f"  URL:  {public}")
+                print(f"  API:  {public}/v1/chat/completions")
+            else:
+                print("  Endpoint not ready yet (the first llama.cpp build can take ~10 min).")
+                print(f"  Follow it with: kaggle kernels logs -f {username}/modserve-{config.sid}")
+            print(f"  Open in browser: modserve open --provider kaggle --session {config.sid}")
+            return 0
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    def _kernel_failed(self, ref: str) -> bool:
+        cli = self.info.find_cli()
+        if not cli:
+            return False
+        try:
+            res = subprocess.run([cli, "kernels", "status", ref], capture_output=True, text=True, timeout=20, env=self._cli_env())
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return res.returncode == 0 and "error" in res.stdout.lower().replace(ref.lower(), "")
 
     def _wait_for_public_url(self, ref: str, wait_secs: int = 600) -> str:
         """Follow the kernel log until the tunnel URL appears (or `wait_secs` pass)."""
@@ -544,7 +514,11 @@ class KaggleProvider:
             return ""
         finally:
             timer.cancel()
-            proc.kill()
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         return ""
 
     def deploy(self) -> None:
@@ -570,8 +544,16 @@ class KaggleProvider:
         if not username or not sid:
             print("  Could not determine the Kaggle username or session.")
             return
-        subprocess.run([self.info.find_cli() or "kaggle", "kernels", "delete", f"{username}/modserve-{sid}", "-y"], env=self._cli_env())
+        done = subprocess.run(  # captured: a closed pipe must not abort the delete
+            [self.info.find_cli() or "kaggle", "kernels", "delete", f"{username}/modserve-{sid}", "-y"],
+            env=self._cli_env(), capture_output=True, text=True,
+        )
+        with contextlib.suppress(OSError):
+            print(f"{getattr(done, 'stdout', '') or ''}{getattr(done, 'stderr', '') or ''}", end="", flush=True)
         self.invalidate()
+        from src.local_sessions import remove_local_session
+
+        remove_local_session(sid)  # the kernel is gone: status-line / up --reuse must not point at its dead tunnel
 
     def open(self, sid: str) -> None:
         username = self._resolve_username()

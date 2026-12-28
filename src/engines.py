@@ -1,14 +1,34 @@
+from __future__ import annotations
+
 import os
 import pathlib
 import re
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import modal
+if TYPE_CHECKING:
+    import modal
 
-from src.providers import AUTO_DOCKER_IMAGE, DEFAULT_DOCKER_IMAGE, DOCKER_IMAGE_PRESETS, image_preset_for
+from src.providers import AUTO_DOCKER_IMAGE, DEFAULT_DOCKER_IMAGE, DOCKER_IMAGE_PRESETS, TURBO_KV_TYPES, UPSTREAM_CUDA_IMAGE, image_preset_for
 
 DEFAULT_ENGINE = "llamacpp"
+
+
+def _local_draft_path(spec: str) -> str:
+    """`repo:file.gguf` -> local path (all shards downloaded with hf-xet); anything else -> "" (use `-hfd` as is)."""
+    if not spec.lower().endswith(".gguf") or ":" not in spec:
+        return ""
+    repo, filename = spec.rsplit(":", 1)
+    try:
+        try:
+            from gguf_files import download_gguf
+        except ImportError:
+            from src.gguf_files import download_gguf  # type: ignore[import-not-found]
+
+        return download_gguf(repo, filename, os.environ.get("HF_TOKEN") or None)
+    except Exception as exc:
+        print(f"[draft] could not fetch {spec} ({type(exc).__name__}); speculative decoding may fail", flush=True)
+        return ""
 
 
 def _bundle_src(img: modal.Image) -> modal.Image:
@@ -21,13 +41,23 @@ def _bundle_src(img: modal.Image) -> modal.Image:
 
 def _runtime_image(base_image: str) -> modal.Image:
     """Base engine image + the Python runtime modserve's proxy needs."""
+    import modal
+
+    if base_image == UPSTREAM_CUDA_IMAGE:  # a floating tag is never pulled again: use the digest the CLI pinned
+        base_image = os.environ.get("MODSERVE_IMAGE_REF") or base_image
+    # Allow pinning context-sift to a commit/tag/branch via env for reproducible builds
+    # without hardcoding a SHA that drifts from upstream.
+    sift_ref = os.environ.get("MODSERVE_CONTEXT_SIFT_REF", "").strip()
+    sift_pkg = "context-sift @ git+https://github.com/joaoeudes7/compact_llm_summary.git"
+    if sift_ref:
+        sift_pkg = f"{sift_pkg}@{sift_ref}"
     return _bundle_src(
         modal.Image.from_registry(base_image, add_python="3.12")
         .entrypoint([])
         .apt_install("git")
         .pip_install(
             "huggingface-hub", "hf-xet", "httpx", "starlette",
-            "context-sift @ git+https://github.com/joaoeudes7/compact_llm_summary.git",
+            sift_pkg,
         )
         .env({
             "HF_XET_ENABLE": "1",
@@ -89,7 +119,7 @@ class LlamaCppEngine(Engine):
     model_format = "gguf"
     supports_kv_slots = True
     supports_speculative = True
-    kv_cache_types = ("turbo4", "turbo3", "turbo2", "q8_0", "q4_0", "f16")
+    kv_cache_types = TURBO_KV_TYPES
     image_presets = tuple(DOCKER_IMAGE_PRESETS)
 
     def image(self) -> modal.Image:
@@ -127,7 +157,7 @@ class LlamaCppEngine(Engine):
             "--flash-attn", "on",
             "--cache-prompt",
             "--cache-reuse", "256",
-            "--cache-ram", "1024",
+            "--cache-ram", os.environ.get("MODSERVE_CACHE_RAM") or "4096",
             "--cache-idle-slots",
             "--kv-unified",
             "--no-mmap",
@@ -140,12 +170,42 @@ class LlamaCppEngine(Engine):
         else:
             cmd += ["-hf", model]
         if dflash_model:
-            cmd += ["-hfd", dflash_model, "--spec-draft-n-max", str(spec_draft_n_max)]
+            draft_path = _local_draft_path(dflash_model)
+            cmd += (["-md", draft_path] if draft_path else ["-hfd", dflash_model]) + ["--spec-draft-n-max", str(spec_draft_n_max)]
         cmd += ["--spec-type", spec_type]
         if api_key:
             cmd += ["--api-key", api_key]
-        cmd = _drop_flags(cmd, preset.drop_flags if preset else ())
+        binary = preset.binary if preset else "/app/llama-server"
+        drop = tuple(dict.fromkeys([*(preset.drop_flags if preset else ()), *_probe_unsupported_flags(binary)]))
+        cmd = _drop_flags(cmd, drop)
         return [*cmd, *shlex.split(extra_args)] if extra_args.strip() else cmd
+
+
+_PROBE_OPTIONAL_FLAGS: tuple[str, ...] = (
+    "--spec-type", "--spec-draft-n-max", "--cache-reuse", "--cache-ram",
+    "--cache-idle-slots", "--kv-unified", "--slot-save-path", "--mlock",
+)
+_UNSUPPORTED_FLAGS_CACHE: dict[str, tuple[str, ...]] = {}
+
+
+def _probe_unsupported_flags(binary: str) -> tuple[str, ...]:
+    """Optional flags that `binary` does not list in `--help` (fail-open when `binary` is not present locally)."""
+    if binary in _UNSUPPORTED_FLAGS_CACHE:
+        return _UNSUPPORTED_FLAGS_CACHE[binary]
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        return ()
+    try:
+        import subprocess
+
+        res = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10, check=False)
+        help_text = (res.stdout or "") + "\n" + (res.stderr or "")
+    except Exception:
+        return ()
+    if "--ctx-size" not in help_text:
+        return ()
+    missing = tuple(f for f in _PROBE_OPTIONAL_FLAGS if f not in help_text)
+    _UNSUPPORTED_FLAGS_CACHE[binary] = missing
+    return missing
 
 
 def _drop_flags(cmd: list[str], flags: tuple[str, ...]) -> list[str]:

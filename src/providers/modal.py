@@ -33,6 +33,16 @@ MODAL_INFO = ProviderInfo(
 )
 
 
+def has_modal_credentials() -> bool:
+    token_json = os.path.expanduser("~/.modal/token.json")
+    token_toml = os.path.expanduser("~/.modal.toml")
+    return (
+        os.path.exists(token_json)
+        or os.path.exists(token_toml)
+        or bool(os.environ.get("MODAL_TOKEN_ID"))
+    )
+
+
 class ModalProvider:
     info: ProviderInfo = MODAL_INFO
 
@@ -46,13 +56,7 @@ class ModalProvider:
     def ensure_auth(self) -> bool:
         if not self.check_available():
             return False
-        token_json = os.path.expanduser("~/.modal/token.json")
-        token_toml = os.path.expanduser("~/.modal.toml")
-        if (
-            not os.path.exists(token_json)
-            and not os.path.exists(token_toml)
-            and not os.environ.get("MODAL_TOKEN_ID")
-        ):
+        if not has_modal_credentials():
             print("  Modal not authenticated.")
             print("  Run:  modserve auth --provider modal")
             print("  Or:   export MODAL_TOKEN_ID=...")
@@ -61,7 +65,8 @@ class ModalProvider:
         return True
 
     def auth(self) -> None:
-        subprocess.run(["modal", "setup"])
+        cli = self.info.find_cli() or "modal"
+        subprocess.run([cli, *self.info.login_cmd[1:]])
 
     def ps(self) -> None:
         from src import cli

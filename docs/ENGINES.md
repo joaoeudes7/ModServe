@@ -88,14 +88,12 @@ the session record second, so deployed apps keep working without environment var
 
 ## Known gaps (not engine-agnostic yet)
 
-These are tracked in `docs/ROADMAP.md`:
-
 - GPU choice and VRAM fit (`estimate_vram_from_file_size`, `recommend_gpu`) assume the
   whole GGUF plus KV cache fits in VRAM. Engines that offload to RAM/SSD need their own
   estimator and RAM/disk sizing.
 - Model discovery in the TUI lists only Hugging Face GGUF repositories.
-- `--cache-type-k/-v` flags and their `turbo4` default still exist on the CLI; engines
-  without KV cache types simply ignore them.
+- `--cache-type-k/-v` flags still exist on the CLI; engines without KV cache types
+  ignore them.
 
 ## Testing a new engine
 

@@ -1,0 +1,23 @@
+# llama-server with Dory 2.0 support: NVIDIA's model card builds it from this branch because
+# ggml-org/llama.cpp#32766 is not merged yet. Drop this image once the PR lands (the default image will do).
+# Same rules as Dockerfile.runtime: nothing model-specific inside (no weights, no keys); the NVIDIA driver is the host's.
+ARG CUDA=12.8.1
+FROM nvidia/cuda:${CUDA}-devel-ubuntu22.04 AS build
+ARG BRANCH=nemotron-academia
+ARG CUDA_ARCHS="75;80;86;89;90"
+RUN apt-get update && apt-get install -y --no-install-recommends git cmake ninja-build build-essential libcurl4-openssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch ${BRANCH} https://github.com/shan18/llama.cpp.git /src
+WORKDIR /src
+RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+        -DLLAMA_CURL=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    && cmake --build build --target llama-server -j"$(nproc)" \
+    && git rev-parse HEAD > /llama-commit.txt
+
+FROM nvidia/cuda:${CUDA}-runtime-ubuntu22.04
+RUN apt-get update && apt-get install -y --no-install-recommends libcurl4 libgomp1 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/build/bin/llama-server /app/llama-server
+COPY --from=build /llama-commit.txt /app/llama-commit.txt
+WORKDIR /app
+EXPOSE 8080
+ENTRYPOINT ["/app/llama-server"]

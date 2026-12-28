@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
+import dataclasses
 import json
 import math
 import os
+import shutil
 import pathlib
 import re
 import shlex
@@ -23,11 +26,13 @@ DEFAULT_GPU = "T4"
 DEFAULT_TIMEOUT = "4h"
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_CTX_SIZE = 220000
+from src.providers import load_default_provider  # noqa: E402
 from src.providers import parse_ctx_size  # noqa: E402  (re-exported for callers/tests)
 
 DEFAULT_TIMEOUT_SECS = 14400
-DEFAULT_CACHE_TYPE_K = "turbo4"
-DEFAULT_CACHE_TYPE_V = "turbo4"
+DEFAULT_CACHE_TYPE_K = "q8_0"  # fallback for records without a cache type: valid on every image (turbo* is fork-only)
+AUTO_CACHE_TYPE = "auto"  # CLI/TUI default: resolved per image (turbo4 where supported)
+DEFAULT_CACHE_TYPE_V = "q8_0"
 DEFAULT_BATCH_SIZE = 8192
 DEFAULT_UBATCH_SIZE = 2048
 from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
@@ -39,6 +44,7 @@ from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
     estimate_vram_from_file_size,
     fitting_tiers,
     sorted_tiers,
+    tier_cost,
     tier_price,
 )
 OUTPUT_BUFFER_LINES = 5000
@@ -53,6 +59,9 @@ _ERROR_CONTEXT_LINES = 10
 _ERROR_PATTERNS: list[tuple[str, str]] = [
     (r"FileNotFoundError:.*", "Binary not found"),
     (r"Runner failed with exception", "Modal runtime crashed"),
+    (r"unknown model architecture", "Model architecture not supported by this image"),
+    (r"unknown speculative type", "This image's llama.cpp is too old for this speculative decoding type"),
+    (r"ERROR: engine server exited with code \d+ during startup", "Server failed to start"),
     (r"Runner terminated", "Server process killed (OOM or segfault)"),
     (r"CUDA error: out of memory", "GPU out of memory (OOM)"),
     (r"failed to download model", "Model download failed"),
@@ -131,6 +140,8 @@ class SessionConfig:
     sift: bool = True
     max_containers: int = 1
     extra_args: str = ""
+    capacity_wait: int = 0  # Colab: seconds to keep asking for a GPU Google has none of
+    fallback_gpus: tuple[str, ...] = ()  # Colab: then try these, in order (only those the model fits)
 
     @property
     def ngl(self) -> int:
@@ -259,9 +270,9 @@ def check_modal() -> bool:
 def ensure_auth() -> bool:
     if not check_modal():
         return False
-    token_json = os.path.expanduser("~/.modal/token.json")
-    token_toml = os.path.expanduser("~/.modal.toml")
-    if not os.path.exists(token_json) and not os.path.exists(token_toml) and not os.environ.get("MODAL_TOKEN_ID"):
+    from src.providers.modal import has_modal_credentials
+
+    if not has_modal_credentials():
         print("  Modal not authenticated.")
         print("  Run:  modserve auth")
         print("  Or:   export MODAL_TOKEN_ID=...")
@@ -274,6 +285,20 @@ def get_sessions():
     import modal
 
     return modal.Dict.from_name("llm-sessions", create_if_missing=True)
+
+
+def get_running_session(sid: str) -> dict[str, Any] | None:
+    """A running session's record: Colab/Kaggle runs live in a local file, Modal ones in the Modal Dict."""
+    from src.local_sessions import load_local_sessions
+
+    local = load_local_sessions().get(sid)
+    if local:
+        return local
+    try:
+        raw = get_sessions().get(sid)
+    except Exception:
+        return None
+    return raw if isinstance(raw, dict) else None
 
 
 def get_workspace() -> str:
@@ -338,22 +363,31 @@ def get_gguf_file_size(model_id: str, filename: str, hf_token: str = "") -> int 
         return None
 
 
-def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str = "") -> dict:
+def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str = "", progress: Any = None) -> dict:
     from huggingface_hub import hf_hub_download
 
     result: dict[str, Any] = {"params_b": None, "file_size_gb": None}
 
+    def _set(key: str, value: Any) -> None:
+        result[key] = value
+        if progress is not None:
+            progress({key: value})
+
     if gguf_filename:
-        file_size = get_gguf_file_size(model_id, gguf_filename, hf_token)
+        from src.gguf_files import gguf_total_size
+        from src.gguf_meta import fetch_gguf_dims
+
+        file_size = gguf_total_size(model_id, gguf_filename, hf_token) or get_gguf_file_size(model_id, gguf_filename, hf_token)
         if file_size:
-            result["file_size_gb"] = round(file_size / (1024**3), 2)
+            _set("file_size_gb", round(file_size / 1e9, 2))  # GB, like the TUI (all shards of a split file summed)
+        _set("dims", fetch_gguf_dims(model_id, gguf_filename, hf_token or None, timeout=8))  # real KV cache size, or None
 
     try:
         config_path = hf_hub_download(model_id, "config.json", token=hf_token or None)
         with open(config_path) as file_obj:
             config = json.load(file_obj)
-    except (OSError, json.JSONDecodeError) as exc:
-        result["error"] = str(exc)
+    except Exception as exc:
+        _set("error", str(exc))
         return result
 
     hidden = config.get("hidden_size") or config.get("d_model") or 0
@@ -365,7 +399,7 @@ def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str 
     intermediate = config.get("intermediate_size") or hidden * 4
 
     if not hidden or not layers or not vocab:
-        result["error"] = "Cannot estimate size"
+        _set("error", "Cannot estimate size")
         return result
 
     embed = hidden * vocab
@@ -373,8 +407,8 @@ def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str 
     mlp = layers * 3 * hidden * intermediate
     params = (embed + attn + mlp) / 1e9
 
-    result["params_b"] = round(params, 1)
-    result["model_type"] = config.get("model_type", "unknown")
+    _set("params_b", round(params, 1))
+    _set("model_type", config.get("model_type", "unknown"))
     return result
 
 
@@ -394,12 +428,12 @@ def best_gpu_for_vram(required_vram: float, tiers: dict[str, dict] | None = None
     return fit[0] if fit else None
 
 
-def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> str:
+def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str | None = None, tiers: dict[str, dict] | None = None, dims: Any = None) -> str:
     """Smallest fitting tier of `tiers`; the largest one when none fits (check_gpu_fit then reports it)."""
     if file_size_gb is not None:
-        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type)
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type, dims)
     elif params_b is not None:
-        required_vram = estimate_gguf_vram(params_b, ctx_size)
+        required_vram = estimate_gguf_vram(params_b, ctx_size, cache_type, dims)
     else:
         return DEFAULT_GPU
 
@@ -409,7 +443,7 @@ def recommend_gpu(params_b: float | None, file_size_gb: float | None = None, ctx
     return gpu_tiers_auto(tiers)[-1][0]
 
 
-def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str = "turbo4", tiers: dict[str, dict] | None = None) -> tuple[bool, str, str]:
+def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None = None, ctx_size: int = 16384, cache_type: str | None = None, tiers: dict[str, dict] | None = None, dims: Any = None) -> tuple[bool, str, str]:
     if params_b is None and file_size_gb is None:
         return True, "", ""
 
@@ -419,13 +453,15 @@ def check_gpu_fit(params_b: float | None, gpu: str, file_size_gb: float | None =
         return True, "", ""
 
     if file_size_gb is not None:
-        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type)
-        model_desc = f"{file_size_gb:.1f} GiB file"
+        required_vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache_type, dims)
+        model_desc = f"{file_size_gb:.1f} GB file"
     else:
-        required_vram = estimate_gguf_vram(params_b, ctx_size)
+        required_vram = estimate_gguf_vram(params_b, ctx_size, cache_type, dims)
         model_desc = f"~{params_b}B params"
 
-    available_vram = gpu_info["vram"] * 0.85
+    from src.sizing import USABLE_VRAM_FRACTION
+
+    available_vram = gpu_info["vram"] * USABLE_VRAM_FRACTION
     if required_vram <= available_vram:
         return True, "", ""
 
@@ -464,10 +500,13 @@ def get_idle_seconds() -> float:
 
 _ALLOWED_ENV_VARS = frozenset({
     "PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR",
-    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV",
+    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_ENV", "MODAL_CONFIG_PATH",
     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
     "MODSERVE_SUFFIX", "MODSERVE_REGION", "MODSERVE_SIFT", "MODSERVE_IMAGE",
+    "MODSERVE_PIN_IMAGE", "MODSERVE_PROVIDER",
+    "MODSERVE_CONFIG_PATH", "MODSERVE_CONFIG_DIR",
     "MODSERVE_ENGINE", "MODSERVE_ENGINE_CMD", "MODSERVE_ENGINE_HEALTH",
+    "MODSERVE_DORY2_IMAGE", "MODSERVE_SLOT_TTL", "MODSERVE_CACHE_RAM",
 })
 
 
@@ -479,10 +518,12 @@ def build_modal_env(suffix: str) -> dict[str, str]:
 
 
 def get_default_hf_token() -> str:
+    from src.providers import load_config
+
     return (
         os.environ.get("HF_TOKEN")
         or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        or ""
+        or str(load_config().get("hf_token", "") or "")
     )
 
 
@@ -635,28 +676,55 @@ def resolve_model_selection(args: argparse.Namespace) -> ModelSelection:
     return ModelSelection(model_name, gguf_model, gguf_filename)
 
 
-def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, float | None]:
-    """Return the least aggressive cache type that fits `gpu`, or (default, None)."""
-    from src.providers import DEFAULT_DOCKER_IMAGE, kv_cache_types_for_image
+def _with_default_file(selection: ModelSelection, hf_token: str) -> ModelSelection:
+    """`--gguf-model repo` with no file: pick the main model file ourselves.
 
-    # Most compressed last; only types the active image supports are considered.
+    llama-server's own `-hf repo` choice is by name and can land on a DFlash drafter or mmproj sitting in the same repo
+    (e.g. `neutrino-2-draft.gguf`, arch `dflash`), which then fails to load. Same file the TUI pre-selects.
+    """
+    if selection.gguf_filename or selection.model_name.startswith(("hf://", "/", ".", "~")) or "/" not in selection.gguf_model:
+        return selection
+    from src.gguf_files import default_model_index, list_repo_ggufs
+
+    files = list_repo_ggufs(selection.gguf_model, hf_token or None)
+    if files is None or not files.models:
+        return selection
+    choice = files.models[default_model_index(files.models)]
+    others = len(files.models) - 1
+    extra = f" ({others} other file{'s' if others != 1 else ''}; pass repo:file to choose)" if others else ""
+    print(f"  Model file: {choice.filename}{extra}")
+    return ModelSelection(selection.model_name, selection.gguf_model, choice.filename)
+
+
+def _fit_with_cache(params_b: float | None, gpu: str, file_size_gb: float | None, ctx_size: int, tiers: dict[str, dict] | None = None, image: str | None = None, dims: Any = None, cache_request: str = "auto") -> tuple[str, float | None]:
+    """Return the least aggressive cache type that fits `gpu`, or (default, None). Same rule as the TUI ("auto")."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, kv_cache_types_for_image
+    from src.sizing import cache_ladder, fit_cache
+
     if image is None:
         image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
     allowed = kv_cache_types_for_image(image)
-    ladder = [c for c in ("turbo4", "turbo3", "turbo2") if c in allowed] or [allowed[0]]
+    explicit = cache_request not in ("auto", "")
+    if explicit:  # the user chose a KV cache type (TUI confirm, --cache-type-k): honour it, only judge the fit
+        from src.providers import coerce_cache_type
+
+        chosen = coerce_cache_type(cache_request, image)
+        info = (tiers or GPU_TIERS).get(gpu)
+        if file_size_gb is None or not info:
+            return chosen, None
+        need = estimate_vram_from_file_size(file_size_gb, ctx_size, chosen, dims)
+        from src.sizing import USABLE_VRAM_FRACTION
+
+        return chosen, (need if need <= info["vram"] * USABLE_VRAM_FRACTION else None)
     if file_size_gb is None:
-        return ladder[0], None
+        return cache_ladder(allowed)[0], None
     info = (tiers or GPU_TIERS).get(gpu)
     if not info:
-        return ladder[0], None
-    for cache in ladder:
-        vram = estimate_vram_from_file_size(file_size_gb, ctx_size, cache)
-        if vram <= info["vram"] * 0.85:
-            return cache, vram
-    return ladder[0], None
+        return cache_ladder(allowed)[0], None
+    return fit_cache(file_size_gb, ctx_size, info["vram"], allowed, dims)
 
 
-def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None) -> tuple[str, str]:
+def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, file_size_gb: float | None = None, ctx_size: int = 16384, tiers: dict[str, dict] | None = None, image: str | None = None, dims: Any = None, cache_request: str = "auto") -> tuple[str, str]:
     """Resolve the machine from the active provider's `tiers` (default: Modal), cheapest that fits.
 
     `image` is the Docker image in use ("" for runners without one). Returns (gpu_tier, cache_type).
@@ -664,13 +732,15 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
     if not requested_gpu:
         if file_size_gb is not None:
             for name, _info in gpu_tiers_auto(tiers):
-                cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image)
+                cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image, dims, cache_request)
                 if cache_vram is not None:
                     return name, cache
-        gpu = recommend_gpu(params_b, file_size_gb, ctx_size, tiers=tiers)
-        cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size, tiers, image)
-        if tiers is not None and not force:
-            ok, message, suggestion = check_gpu_fit(params_b, gpu, file_size_gb, ctx_size, cache, tiers)
+        # Nothing fit the auto ladder: recommend with the cache type this image/request really uses, not a stale default.
+        fallback_cache, _ = _fit_with_cache(params_b, "", file_size_gb, ctx_size, tiers, image, dims, cache_request)
+        gpu = recommend_gpu(params_b, file_size_gb, ctx_size, fallback_cache, tiers=tiers, dims=dims)
+        cache, _ = _fit_with_cache(params_b, gpu, file_size_gb, ctx_size, tiers, image, dims, cache_request)
+        if not force:
+            ok, message, suggestion = check_gpu_fit(params_b, gpu, file_size_gb, ctx_size, cache, tiers, dims)
             if not ok:
                 print()
                 print(message)
@@ -679,8 +749,8 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
                 sys.exit(1)
         return gpu, cache
 
-    cache, _ = _fit_with_cache(params_b, requested_gpu, file_size_gb, ctx_size, tiers, image)
-    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size, cache, tiers)
+    cache, _ = _fit_with_cache(params_b, requested_gpu, file_size_gb, ctx_size, tiers, image, dims, cache_request)
+    ok, message, suggestion = check_gpu_fit(params_b, requested_gpu, file_size_gb, ctx_size, cache, tiers, dims)
     if ok or force:
         return requested_gpu, cache
 
@@ -702,7 +772,8 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
         requested = getattr(args, attr)
         supported = coerce_cache_type(requested, image)
         if supported != requested:
-            print(f"  KV cache {requested} isn't supported by this image; using {supported}.")
+            if requested != "auto":
+                print(f"  KV cache {requested} isn't supported by this image; using {supported}.")
             setattr(args, attr, supported)
     return SessionConfig(
         sid=resolve_session_id(args.session),
@@ -743,28 +814,59 @@ def prompt_for_confirmation(skip_confirmation: bool) -> None:
         sys.exit(0)
 
 
-def store_session(config: SessionConfig) -> None:
+def store_session(config: SessionConfig, provider: str = "") -> None:
     sessions = get_sessions()
-    sessions[config.sid] = config.to_session_payload()
+    payload = config.to_session_payload()
+    # Launcher metadata (status line / reuse); kept out of to_session_payload to preserve its shape.
+    payload["started_at"] = time.time()
+    payload["provider"] = provider or os.environ.get("MODSERVE_PROVIDER") or load_default_provider()
+    previous = sessions.get(config.sid)
+    if isinstance(previous, dict) and previous.get("deployed_app"):
+        payload["deployed_app"] = previous["deployed_app"]  # `cancel` still has to stop that app
+    sessions[config.sid] = payload
 
 
-def extend_session(sid: str, seconds: int = 1800) -> None:
+def extend_session(sid: str, seconds: int = 1800) -> bool:
+    """Add `seconds` to the session's current deadline. False when there is no such session."""
     sessions = get_sessions()
     config = sessions.get(sid, {})
     if not config:
-        return
-    ext_until = time.time() + seconds
-    config["extended_until"] = ext_until
+        return False
+    deadline = config.get("expires_at") or float(config.get("started_at") or 0) + float(config.get("timeout") or 0)
+    config["extended_until"] = max(time.time(), float(deadline), float(config.get("extended_until") or 0)) + seconds
     sessions[sid] = config
+    return True
+
+
+def play_alert() -> bool:
+    """Play a short system sound. False when there is no player, so the caller can ring the terminal bell."""
+    for player, sound in (
+        ("afplay", "/System/Library/Sounds/Glass.aiff"),
+        ("paplay", "/usr/share/sounds/freedesktop/stereo/complete.oga"),
+    ):
+        if shutil.which(player) and os.path.exists(sound):
+            try:
+                subprocess.Popen([player, sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True
+            except OSError:
+                break
+    return False
+
+
+def session_deadline(sid: str) -> float:
+    """When the server will stop this session (epoch seconds), 0 when unknown or unreachable."""
+    try:
+        return float(get_sessions().get(sid, {}).get("expires_at") or 0)
+    except Exception:
+        return 0.0
 
 
 def extend_session_safe(sid: str, seconds: int = 1800) -> bool:
     """Extend a session, returning False when the Modal dict is unreachable."""
     try:
-        extend_session(sid, seconds)
+        return extend_session(sid, seconds)
     except Exception:
         return False
-    return True
 
 
 def read_single_key(fd: int, timeout: float = 0.1) -> str:
@@ -867,7 +969,7 @@ def delete_session(sid: str) -> None:
 def delete_session_unless_cancelled(sid: str) -> None:
     sessions = get_sessions()
     config = sessions.get(sid, {})
-    if config.get("cancelled"):
+    if config.get("cancelled") or config.get("deployed_app"):  # a deployed container reads its config from it
         return
     try:
         del sessions[sid]
@@ -875,7 +977,7 @@ def delete_session_unless_cancelled(sid: str) -> None:
         pass
 
 
-def print_model_estimate(model_name: str, hf_token: str, gguf_filename: str = "") -> dict[str, Any]:
+def print_model_estimate(model_name: str, hf_token: str, gguf_filename: str = "", extra_gguf: str = "") -> dict[str, Any]:
     estimate_id = model_name
     if model_name.startswith("hf://"):
         parts = model_name.removeprefix("hf://").split("/")
@@ -883,17 +985,36 @@ def print_model_estimate(model_name: str, hf_token: str, gguf_filename: str = ""
             estimate_id = f"{parts[0]}/{parts[1]}"
     print("  Checking model size...", end="", flush=True)
     result: dict[str, Any] = {"params_b": None, "file_size_gb": None}
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def _apply(partial: dict[str, Any]) -> None:  # the worker reports values as they are found, not only at the end
+        with lock:
+            if not done.is_set():
+                result.update(partial)
+
     t = threading.Thread(
-        target=lambda: result.update(estimate_model_params(estimate_id, hf_token, gguf_filename)),
+        target=lambda: _apply(estimate_model_params(estimate_id, hf_token, gguf_filename, progress=_apply)),
         daemon=True,
     )
     t.start()
-    t.join(timeout=8)
-    if t.is_alive():
-        print(" (timeout, using default GPU)")
-        return result
+    t.join(timeout=12)
+    timed_out = t.is_alive()
+    with lock:  # snapshot and ignore anything the still-running worker reports afterwards
+        snapshot = dict(result)
+        done.set()
+    result = snapshot
+    if timed_out:
+        print(" (timeout, using partial info)")
+    if extra_gguf.lower().endswith(".gguf") and ":" in extra_gguf and result.get("file_size_gb") is not None:
+        from src.gguf_files import gguf_total_size  # the DFlash drafter sits in VRAM next to the model
+
+        repo, _, name = extra_gguf.rpartition(":")
+        extra = gguf_total_size(repo, name, hf_token or None)
+        if extra:
+            result["file_size_gb"] = round(result["file_size_gb"] + extra / 1e9, 2)
     if result.get("file_size_gb") is not None:
-        print(f" {result['file_size_gb']:.1f} GiB")
+        print(f" {result['file_size_gb']:.1f} GB")
     elif result.get("params_b") is not None:
         print(f" ~{result['params_b']}B ({result.get('model_type', '?')})")
     else:
@@ -912,8 +1033,8 @@ def print_run_summary(args: argparse.Namespace, gpu_tier: str, timeout_secs: int
 
 def print_keep_alive_details(config: SessionConfig, url: str, gpu_info: dict[str, Any], timeout_label: str) -> None:
     print()
-    print("  Engine: llamacpp (TurboQuant)")
-    print("  Session started (keep-alive)")
+    print("  Engine: llamacpp")
+    print("  Deployed (keep-alive): starts on the first request, scales to zero when idle")
     print(f"  URL:  {url}")
     print(f"  GPU:  {config.gpu_tier} (${gpu_info.get('cost_per_hour', 0):.2f}/h)")
     max_cost = gpu_info.get("cost_per_hour", 0) * (config.timeout_secs / 3600)
@@ -921,26 +1042,28 @@ def print_keep_alive_details(config: SessionConfig, url: str, gpu_info: dict[str
     print()
     print(f"  KV Cache: K={config.ctk} / V={config.ctv}")
     print()
-    api_url = make_api_url(
-        get_workspace(),
-        config.gpu_tier,
-        config.sid,
-        config.suffix,
-    )
-    print(f"  curl {api_url} \\")
-    print("    -H 'Content-Type: application/json' \\")
-    if config.api_key:
-        print(f"    -H 'Authorization: Bearer {config.api_key}' \\")
-    print(f"    -d '{{\"model\":\"{config.model_id}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'")
+    print(f"  {build_curl_command(f'{url}/v1/chat/completions', config.model_id, config.api_key)}")
     print()
-    print("  Need to deploy first:")
-    print("    modserve deploy")
+    print(f"  Stop it with: modserve cancel --provider modal --session {config.sid}")
+
+
+def _image_pin_env() -> dict[str, str]:
+    """MODSERVE_IMAGE_REF when the run uses the mainline image (see `pinned_upstream_ref`)."""
+    from src.providers import DEFAULT_DOCKER_IMAGE, UPSTREAM_CUDA_IMAGE, pinned_upstream_ref
+
+    if (os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE) != UPSTREAM_CUDA_IMAGE:
+        return {}
+    ref = pinned_upstream_ref()
+    return {"MODSERVE_IMAGE_REF": ref} if ref else {}
 
 
 def start_modal_serve_process(config: SessionConfig) -> subprocess.Popen[str]:
     cmd = ["modal", "serve", str(MODAL_ROOT)]
     env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
     env.update(build_modal_runtime_env(config))
+    env.update(_image_pin_env())
+    if not sys.stdout.isatty():
+        env["COLUMNS"] = "220"  # a wrapped endpoint URL could not be read back
     devnull = os.open(os.devnull, os.O_RDONLY)
     try:
         return subprocess.Popen(
@@ -955,13 +1078,22 @@ def start_modal_serve_process(config: SessionConfig) -> subprocess.Popen[str]:
         os.close(devnull)
 
 
+_GENERIC_KILL = "Server process killed (OOM or segfault)"
+
+
 def extract_errors(lines: list[str]) -> list[tuple[str, str]]:
+    """Most recent error in the window; a specific cause (bad architecture, failed start) beats the generic
+    "Runner terminated" that always follows it."""
+    generic: list[tuple[str, str]] = []
     for line in reversed(lines):
         stripped = line.strip()
         for pattern, label in _ERROR_PATTERNS:
             if re.search(pattern, stripped):
-                return [(label, stripped)]
-    return []
+                if label != _GENERIC_KILL:
+                    return [(label, stripped)]
+                generic = generic or [(label, stripped)]
+                break
+    return generic
 
 
 def is_recoverable_server_error(label: str) -> bool:
@@ -973,7 +1105,7 @@ def error_context(lines: list[str], err_line: str, context_lines: int = _ERROR_C
         if err_line in line:
             start = max(0, idx - context_lines)
             end = min(len(lines), idx + context_lines + 1)
-            return [l.rstrip("\n") for l in lines[start:end]]
+            return [line.rstrip("\n") for line in lines[start:end]]
     return []
 
 
@@ -1048,8 +1180,8 @@ def maybe_handle_suspend(proc: subprocess.Popen[str], state: DashboardState, ign
         return False
 
     paused_since = time.time()
-    console = live.console if live else print
-    console.print(f"\n  ⏸ System suspended ({gap:.0f}s). Paused (Ctrl+C to stop)...")
+    say = live.console.print if live else (lambda msg: print(msg, flush=True))
+    say(f"\n  ⏸ System suspended ({gap:.0f}s). Paused (Ctrl+C to stop)...")
     while proc.poll() is None:
         check = time.time()
         time.sleep(1)
@@ -1059,7 +1191,7 @@ def maybe_handle_suspend(proc: subprocess.Popen[str], state: DashboardState, ign
         raise RuntimeError("Session ended during suspend.")
 
     suspended = time.time() - paused_since
-    console.print(f"  ▶ Resumed after {suspended:.0f}s.")
+    say(f"  ▶ Resumed after {suspended:.0f}s.")
     state.last_render = time.time()
     return True
 
@@ -1163,18 +1295,15 @@ def live_dashboard(
     api_key: str = "",
     ignore_sleep: bool = False,
 ) -> bool:
-    from rich.live import Live
-    from rich.panel import Panel
-    from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
-    from rich.table import Table
-    from rich.text import Text
-
     if proc.stdout is None:
         return False
 
     killed = [False]
     warmup_sent = [False]
     output_buffer: collections.deque[str] = collections.deque(maxlen=OUTPUT_BUFFER_LINES)
+    buf_lock = threading.Lock()
+    line_count = [0]
+    error_offset = [0]
     current_url = [url]
     current_api_url = [api_url]
     last_extend = [0.0]
@@ -1185,7 +1314,10 @@ def live_dashboard(
         last_render=time.time(),
     )
 
-    threading.Thread(target=keyboard_extend_listener, args=(sid, last_extend), daemon=True).start()
+    # Piped (TUI, CI): rich.Live draws nothing and /dev/tty belongs to whoever is reading the pipe.
+    headless = not sys.stdout.isatty()
+    if not headless:
+        threading.Thread(target=keyboard_extend_listener, args=(sid, last_extend), daemon=True).start()
     # The listener runs in a daemon thread that is killed on process exit, so
     # its finally may never run. Restore the tty from the main process instead.
     import atexit
@@ -1193,51 +1325,84 @@ def live_dashboard(
 
     def reader() -> None:
         for line in proc.stdout:
-            output_buffer.append(line)
+            with buf_lock:
+                output_buffer.append(line)
+                line_count[0] += 1
+            if headless:
+                with contextlib.suppress(OSError):  # keep draining even if our reader went away
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
         proc.stdout.close()
 
     def stop_process(reason: str = "", exit_code: int = 0) -> None:
         if not killed[0]:
             killed[0] = True
-            request_session_stop(sid)
-            proc.kill()
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # a second signal must not interrupt the shutdown
+                if hasattr(signal, name):
+                    signal.signal(getattr(signal, name), signal.SIG_IGN)
+            try:
+                request_session_stop(sid)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.send_signal(signal.SIGINT)  # lets `modal serve` stop the app
+                    except (ProcessLookupError, OSError):
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
         sys.exit(exit_code)
 
     def handle_sigint(sig: int, frame: Any) -> None:
         del sig, frame
         stop_process("Shutting down session by user...")
 
-    signal.signal(signal.SIGINT, handle_sigint)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # the TUI stops a tab with SIGTERM
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handle_sigint)
     threading.Thread(target=reader, daemon=True).start()
 
+    if headless:
+        live_ctx: Any = contextlib.nullcontext(None)
+        main_progress = gpu_progress = main_task = gpu_task = None
+    else:
+        from rich.live import Live
+        from rich.panel import Panel
+        from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+        from rich.table import Table
+        from rich.text import Text
 
+        main_progress = Progress(
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            BarColumn(),
+            TimeElapsedColumn(),
+        )
+        main_task = main_progress.add_task("", total=timeout_secs)
+        gpu_progress = Progress(
+            TextColumn("[bold]GPU Cache[/]"),
+            BarColumn(),
+            TextColumn("{task.percentage:.1f}%"),
+        )
+        gpu_task = gpu_progress.add_task("", total=100)
+        live_ctx = Live(refresh_per_second=4, screen=True)
 
-    main_progress = Progress(
-        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-        BarColumn(),
-        TimeElapsedColumn(),
-    )
-    main_task = main_progress.add_task("", total=timeout_secs)
-    gpu_progress = Progress(
-        TextColumn("[bold]GPU Cache[/]"),
-        BarColumn(),
-        TextColumn("{task.percentage:.1f}%"),
-    )
-    gpu_task = gpu_progress.add_task("", total=100)
-
-    with Live(refresh_per_second=4, screen=True) as live:
+    with live_ctx as live:
         low_warned = False
+        applied_extend = 0.0
         while proc.poll() is None:
             now = time.time()
-            if last_extend[0] > state.start:
-                local_deadline[0] = max(local_deadline[0], last_extend[0] + EXTEND_SHORTCUT_SECONDS)
+            if last_extend[0] > applied_extend:
+                applied_extend = last_extend[0]
+                local_deadline[0] += EXTEND_SHORTCUT_SECONDS
             remote_remaining = sync_remote_remaining_seconds(sid, state, timeout_secs, now)
             if remote_remaining is not None:
                 local_deadline[0] = max(local_deadline[0], now + remote_remaining)
             remaining = max(0, int(local_deadline[0] - now))
             span = local_deadline[0] - state.start
             elapsed = min(now - state.start, span)
-            main_progress.update(main_task, total=span, completed=elapsed)
+            if main_progress is not None:
+                main_progress.update(main_task, total=span, completed=elapsed)
 
             try:
                 if maybe_handle_suspend(proc, state, ignore_sleep, live):
@@ -1249,10 +1414,16 @@ def live_dashboard(
 
             if remaining > 0 and remaining <= LOW_TIME_WARN_SECONDS and not low_warned:
                 low_warned = True
-                live.console.print(
-                    f"\n  [bold yellow]⚠ Less than {LOW_TIME_WARN_SECONDS // 60} minutes remaining. "
-                    "Press x to extend +30m.[/]"
+                warn_msg = (
+                    f"\n  ⚠ Less than {LOW_TIME_WARN_SECONDS // 60} minutes remaining. "
+                    "Press x to extend +30m."
                 )
+                if live is not None:
+                    if not play_alert():  # in the TUI the tab plays it
+                        print("\a", end="", flush=True)
+                    live.console.print(f"[bold yellow]{warn_msg}[/]")
+                else:
+                    print(warn_msg, flush=True)
 
             idle_message = maybe_handle_idle(state, ignore_sleep, now)
             if idle_message:
@@ -1260,18 +1431,25 @@ def live_dashboard(
 
             if now - state.last_parse >= LOG_PARSE_INTERVAL:
                 state.last_parse = now
-                buffered_lines = list(output_buffer)
-                errors = extract_errors(buffered_lines)
+                with buf_lock:
+                    buffered_lines = list(output_buffer)
+                    total_seen = line_count[0]
+                first_index = total_seen - len(buffered_lines)
+                scan_start = max(0, error_offset[0] - first_index)
+                errors = extract_errors(buffered_lines[scan_start:])
                 if errors:
                     label, err_line = errors[0]
                     ctx = error_context(buffered_lines, err_line)
                     if is_recoverable_server_error(label):
-                        output_buffer.clear()
-                        live.console.print(
-                            f"\n  [bold yellow]⚠ {label}. Waiting for replacement container...[/]"
-                        )
+                        error_offset[0] = total_seen
+                        msg = f"\n  ⚠ {label}. Waiting for replacement container..."
+                        if live is not None:
+                            live.console.print(f"[bold yellow]{msg}[/]")
+                        else:
+                            print(msg, flush=True)
                     else:
-                        live.stop()
+                        if live is not None:
+                            live.stop()
                         print(f"\n  ✕ Error detected: {label}")
                         print(f"  {'─' * 50}")
                         for ctx_line in ctx:
@@ -1282,6 +1460,19 @@ def live_dashboard(
                 extract_dashboard_metrics(buffered_lines, state)
                 real_base_url = extract_modal_dev_base_url(buffered_lines)
                 if real_base_url:
+                    if real_base_url != current_url[0]:
+                        def _persist_dev_url(live_url: str = real_base_url) -> None:
+                            try:
+                                sess = get_sessions()
+                                rec = sess.get(sid)
+                                if isinstance(rec, dict) and rec.get("url") != live_url:
+                                    sess[sid] = {**rec, "url": live_url}
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_persist_dev_url, daemon=True).start()
+                    if headless and real_base_url != current_url[0]:
+                        print(f"  URL:  {real_base_url}", flush=True)
                     current_url[0] = real_base_url
                     current_api_url[0] = make_api_url_from_base(real_base_url, sid)
                     if not warmup_sent[0]:
@@ -1294,28 +1485,32 @@ def live_dashboard(
                 modal_run_id = extract_modal_run_id(buffered_lines)
                 if modal_run_id:
                     state.modal_run_id = modal_run_id
-                if state.gpu_cache != "?":
-                    gpu_progress.update(gpu_task, completed=float(state.gpu_cache))
+                if gpu_progress is not None and state.gpu_cache != "?":
+                    try:
+                        gpu_progress.update(gpu_task, completed=float(state.gpu_cache))
+                    except ValueError:
+                        pass
 
-            grid = Table.grid(expand=True)
-            grid.add_column(ratio=1)
-            grid.add_row(build_dashboard_table(current_url[0], model_name, gpu_tier, remaining, elapsed, state, ignore_sleep))
-            grid.add_row(Panel(main_progress, border_style="dim"))
-            if state.gpu_cache != "?":
-                grid.add_row(Panel(gpu_progress, border_style="dim"))
-            hint = (
-                build_curl_command(current_api_url[0], model_name, api_key)
-                if current_api_url[0]
-                else "waiting for server..."
-            )
-            grid.add_row(
-                Panel(
-                    Text(f"[x] extend +30m | Ctrl+C to stop | {hint}", style="dim"),
-                    border_style="dim",
-                    expand=True,
+            if live is not None:
+                grid = Table.grid(expand=True)
+                grid.add_column(ratio=1)
+                grid.add_row(build_dashboard_table(current_url[0], model_name, gpu_tier, remaining, elapsed, state, ignore_sleep))
+                grid.add_row(Panel(main_progress, border_style="dim"))
+                if state.gpu_cache != "?":
+                    grid.add_row(Panel(gpu_progress, border_style="dim"))
+                hint = (
+                    build_curl_command(current_api_url[0], model_name, api_key)
+                    if current_api_url[0]
+                    else "waiting for server..."
                 )
-            )
-            live.update(grid)
+                grid.add_row(
+                    Panel(
+                        Text(f"[x] extend +30m | Ctrl+C to stop | {hint}", style="dim"),
+                        border_style="dim",
+                        expand=True,
+                    )
+                )
+                live.update(grid)
             time.sleep(RENDER_INTERVAL)
 
     returncode = proc.poll()
@@ -1407,16 +1602,58 @@ def cmd_auth(args: argparse.Namespace) -> None:
     provider.auth()
 
 
-def cmd_deploy(args: argparse.Namespace) -> None:
-    provider = _resolve_provider(args)
-    if provider.info.external_runner:
-        provider.deploy()
+def _warn_new_arch(model: str, hf_token: str) -> None:
+    from src.compat import model_architecture, new_arch_warning
+
+    warning = new_arch_warning(model_architecture(model, hf_token or None) or "")
+    if warning:
+        print(f"  ⚠ {warning}")
+
+
+def _preflight(args: argparse.Namespace, selection: ModelSelection) -> None:
+    from src.preflight import model_problems
+
+    problems = model_problems(
+        selection.model_name, selection.gguf_filename, getattr(args, "dflash_model", ""),
+        args.hf_token or get_default_hf_token(),
+    )
+    if problems:
+        for problem in problems:
+            print(f"  ✗ {problem}")
+        print("  Nothing was allocated.")
         sys.exit(1)
 
-    if not ensure_auth():
-        sys.exit(1)
 
-    selection = resolve_model_selection(args)
+def _fallback_gpus(args: argparse.Namespace, provider: Any, config: SessionConfig, model_info: dict[str, Any]) -> tuple[str, ...]:
+    """GPUs to try when Google has none of the requested one, keeping what the model fits.
+
+    From --fallback-gpu, $MODSERVE_GPU_FALLBACK or `gpu_fallback` in config.json; `auto` (the default) means every
+    other GPU of the provider, cheapest first, and `none` disables it.
+    """
+    from src.providers import fallback_gpu_candidates, resolve_gpu_fallback_setting
+
+    provider_name = provider.info.name
+    _source, mode, gpus, invalid = resolve_gpu_fallback_setting(getattr(args, "fallback_gpu", ""), provider_name)
+    for bad in invalid:
+        print(f"  Fallback ignored: unknown GPU {bad!r} for {provider_name}")
+    usable: list[str] = []
+    for gpu in fallback_gpu_candidates(provider_name, config.gpu_tier, mode=mode, gpus=gpus):
+        fits = args.force or check_gpu_fit(
+            model_info["params_b"], gpu, model_info.get("file_size_gb"), config.ctx_size, config.ctk,
+            provider.info.gpu_tiers, model_info.get("dims"),
+        )[0]
+        if fits:
+            usable.append(gpu)
+        elif mode == "custom":
+            print(f"  Fallback {gpu} ignored: the model does not fit it.")
+    return tuple(usable)
+
+
+def _prepare_modal_run(args: argparse.Namespace):
+    """Shared by `run` and `up`: resolve model, image, GPU tier, KV cache and print the estimate.
+    Returns (selection, timeout_secs, gpu_tier, model_info)."""
+    selection = _with_default_file(resolve_model_selection(args), args.hf_token or get_default_hf_token())
+    _ensure_dflash_image(args, device=_device(args))
     _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
     try:
         requested_gpu = normalize_gpu_tier(args.gpu)
@@ -1430,18 +1667,44 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     except ValueError:
         print(f"  Invalid duration: {args.timeout}")
         sys.exit(1)
-    model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
-    gpu_tier, cache_type = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
+    _preflight(args, selection)
+    model_info = print_model_estimate(selection.model_name, args.hf_token or get_default_hf_token(), selection.gguf_filename, getattr(args, "dflash_model", ""))
+    _warn_new_arch(selection.model_name, args.hf_token or get_default_hf_token())
+    _apply_kv_profile(args, None)
+    gpu_tier, cache_type = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size, dims=model_info.get("dims"), cache_request=getattr(args, "cache_type_k", "auto"))
     args.cache_type_k = cache_type
-    args.cache_type_v = cache_type
+    if getattr(args, "cache_type_v", "auto") in ("auto", ""):
+        args.cache_type_v = cache_type
+    _print_fit_breakdown(model_info, gpu_tier, cache_type, args.ctx_size, None)
+    return selection, timeout_secs, gpu_tier, model_info
+
+
+def cmd_deploy(args: argparse.Namespace) -> None:
+    provider = _resolve_provider(args)
+    if provider.info.external_runner:
+        provider.deploy()
+        sys.exit(1)
+
+    if not ensure_auth():
+        sys.exit(1)
+
+    selection, timeout_secs, gpu_tier, model_info = _prepare_modal_run(args)
     port = args.port
     config = build_session_config(args, selection, timeout_secs, gpu_tier, port, model_info.get("file_size_gb"))
     print_run_summary(args, gpu_tier, timeout_secs)
     prompt_for_confirmation(args.yes)
-    store_session(config)
+    store_session(config, provider=provider.info.name)
 
+    url = deploy_modal_app(config)
+    print(f"  URL:  {url}")
+    print(f"  API:  {url}/v1/chat/completions")
+
+
+def deploy_modal_app(config: SessionConfig) -> str:
+    """`modal deploy` the (already stored) session and record where it lives. Returns its base URL."""
     env = build_modal_serve_dev_env(config.suffix, config.sid, config.gpu_tier)
     env.update(build_modal_runtime_env(config))
+    env.update(_image_pin_env())
 
     print(f"  Deploying {config.model_id} ({config.gpu_tier}, llamacpp)...")
     try:
@@ -1459,10 +1722,13 @@ def cmd_deploy(args: argparse.Namespace) -> None:
             print(f"    {line}")
         sys.exit(1)
 
-    ws = get_workspace()
-    url = make_url(ws, config.gpu_tier, config.sid, config.suffix)
-    print(f"  URL:  {url}")
-    print(f"  API:  {make_api_url(ws, config.gpu_tier, config.sid, config.suffix)}")
+    app_suffix = dev_app_suffix(config.suffix, config.sid)
+    url = _modal_domain(get_workspace(), config.gpu_tier, app_suffix, dev=False)
+    sessions = get_sessions()
+    record = sessions.get(config.sid)
+    if isinstance(record, dict):
+        sessions[config.sid] = {**record, "url": url, "deployed_app": f"llm-{app_suffix}" if app_suffix else "llm"}
+    return url
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -1470,7 +1736,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if provider.info.external_runner:
         if not provider.ensure_auth():
             sys.exit(1)
-        selection = resolve_model_selection(args)
+        selection = _with_default_file(resolve_model_selection(args), args.hf_token or get_default_hf_token())
         try:
             requested_gpu = "CPU" if getattr(args, "cpu", False) else (args.gpu or "")
             if requested_gpu:
@@ -1483,14 +1749,31 @@ def cmd_run(args: argparse.Namespace) -> None:
         except ValueError:
             print(f"  Invalid duration: {args.timeout}")
             sys.exit(1)
-        model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
+        from src.providers import TURBO_CUDA_IMAGE
+
+        if getattr(args, "dflash_model", ""):  # DFlash-2 is mainline only: the TurboQuant fork has no `draft-dflash2`
+            for attr in ("cache_type_k", "cache_type_v"):
+                if str(getattr(args, attr, "")).startswith("turbo"):
+                    print(f"  DFlash-2 needs mainline llama.cpp: KV {getattr(args, attr)} -> auto (no TurboQuant).")
+                    setattr(args, attr, "auto")
+        vm_image = (
+            TURBO_CUDA_IMAGE
+            if any(str(getattr(args, a, "")).startswith("turbo") for a in ("cache_type_k", "cache_type_v"))
+            else ""
+        )
+        _preflight(args, selection)
+        model_info = print_model_estimate(selection.model_name, args.hf_token or get_default_hf_token(), selection.gguf_filename, getattr(args, "dflash_model", ""))
+        _warn_new_arch(selection.model_name, args.hf_token or get_default_hf_token())
+        _apply_kv_profile(args, vm_image)
         gpu_tier, cache_type = resolve_gpu_tier(
             requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"),
-            args.ctx_size, tiers=provider.info.gpu_tiers, image="",
+            args.ctx_size, tiers=provider.info.gpu_tiers, image=vm_image, dims=model_info.get("dims"), cache_request=getattr(args, "cache_type_k", "auto"),
         )
         args.cache_type_k = cache_type
-        args.cache_type_v = cache_type
-        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image="")
+        if getattr(args, "cache_type_v", "auto") in ("auto", ""):
+            args.cache_type_v = cache_type
+        _print_fit_breakdown(model_info, gpu_tier, cache_type, args.ctx_size, provider.info.gpu_tiers)
+        config = build_session_config(args, selection, timeout_secs, gpu_tier, args.port, image=vm_image)
         print(f"  Provider: {provider.info.display_name} ({provider.info.name})")
         if provider.info.cost_unit == "cu":
             cu_rate = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0)
@@ -1500,6 +1783,22 @@ def cmd_run(args: argparse.Namespace) -> None:
         else:
             print(f"  GPU:      {gpu_tier} (free quota)")
             print(f"  Duration: {args.timeout} (spends up to {timeout_secs / 3600:g}h of the weekly quota)")
+        if provider.info.name == "colab":
+            from src.preflight import colab_balance
+
+            balance = colab_balance()
+            needed = provider.info.gpu_tiers.get(gpu_tier, {}).get("cu_per_hour", 0) * timeout_secs / 3600
+            if balance is not None and balance < needed:  # not fatal: the free tier has 0 CUs and still gets a T4
+                print(f"  ⚠ {balance:.1f} CUs left, this run needs about {needed:.1f}: it may stop before the timeout.")
+            try:
+                wait = parse_duration(getattr(args, "capacity_wait", "0"))
+            except ValueError:
+                wait = 0
+            fallbacks = _fallback_gpus(args, provider, config, model_info)
+            if fallbacks:  # shown before the confirmation: a fallback may cost more per hour
+                rates = ", ".join(f"{g} ~{provider.info.gpu_tiers[g].get('cu_per_hour', 0):.1f} CUs/h" for g in fallbacks)
+                print(f"  If Google has no {gpu_tier}: {rates}  (--fallback-gpu none disables)")
+            config = dataclasses.replace(config, capacity_wait=wait, fallback_gpus=fallbacks)
         print()
         prompt_for_confirmation(args.yes)
         code = provider.run(config, keep_alive=args.keep_alive)
@@ -1510,38 +1809,19 @@ def cmd_run(args: argparse.Namespace) -> None:
     if not ensure_auth():
         sys.exit(1)
 
-    selection = resolve_model_selection(args)
-    _apply_docker_image(getattr(args, "image", ""), selection.model_name, selection.gguf_filename, _device(args))
-    try:
-        requested_gpu = normalize_gpu_tier(args.gpu)
-    except ValueError as exc:
-        print(f"  {exc}")
-        sys.exit(1)
-    if getattr(args, "cpu", False):
-        requested_gpu = "CPU"
     args.ignore_sleep = args.ignore_sleep or args.keep_alive
-    try:
-        timeout_secs = parse_duration(args.timeout)
-    except ValueError:
-        print(f"  Invalid duration: {args.timeout}")
-        sys.exit(1)
     port = args.port
-    model_info = print_model_estimate(selection.model_name, args.hf_token or "", selection.gguf_filename)
-    gpu_tier, cache_type = resolve_gpu_tier(requested_gpu, model_info["params_b"], args.force, model_info.get("file_size_gb"), args.ctx_size)
-    args.cache_type_k = cache_type
-    args.cache_type_v = cache_type
+    selection, timeout_secs, gpu_tier, model_info = _prepare_modal_run(args)
     config = build_session_config(args, selection, timeout_secs, gpu_tier, port, model_info.get("file_size_gb"))
     gpu_info = print_run_summary(args, gpu_tier, timeout_secs)
     prompt_for_confirmation(args.yes)
-    store_session(config)
+    store_session(config, provider=provider.info.name)
 
-    workspace = get_workspace()
-    public_url = make_url(workspace, config.gpu_tier, config.sid, config.suffix)
-
-    if args.keep_alive:
-        print_keep_alive_details(config, public_url, gpu_info, args.timeout)
+    if args.keep_alive:  # detached = deployed: it scales to zero and outlives this command
+        print_keep_alive_details(config, deploy_modal_app(config), gpu_info, args.timeout)
         return
 
+    workspace = get_workspace()
     try:
         proc = start_modal_serve_process(config)
     except BaseException:
@@ -1564,10 +1844,16 @@ def cmd_run(args: argparse.Namespace) -> None:
         print(exc.format_message(), file=sys.stderr)
         sys.exit(1)
     finally:
+        if proc.poll() is None:  # the dashboard failed: `modal serve` must not keep the GPU on its own
+            proc.terminate()
         delete_session_unless_cancelled(config.sid)
 
 
 def session_url_from_record(sid: str, record: dict[str, Any]) -> str:
+    if record.get("url"):  # notebook providers store their tunnel URL
+        return str(record["url"])
+    if record.get("provider") in ("colab", "kaggle") or "pid" in record:
+        return ""  # a notebook session whose tunnel is not up yet has no endpoint: never invent a Modal URL
     return make_url(
         get_workspace(),
         record.get("gpu", DEFAULT_GPU),
@@ -1606,6 +1892,17 @@ def cancel_modal_session(sid: str) -> None:
     if not config:
         print(f"  Session '{sid}' not found.")
         return
+    app_name = config.get("deployed_app")
+    if app_name:  # stop before marking cancelled so a failed stop doesn't claim cancelled while still deployed
+        from src.providers import PROVIDERS
+
+        modal_bin = PROVIDERS["modal"].info.find_cli() or "modal"
+        result = subprocess.run([modal_bin, "app", "stop", str(app_name), "--yes"], capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"  Could not stop the deployed app {app_name}: {result.stderr.strip()}")
+            print(f"  Stop it with: {modal_bin} app stop {app_name}")
+            sys.exit(1)
+        print(f"  Stopped deployed app {app_name}.")
     config["cancelled"] = True
     sessions[sid] = config
     print(f"  Session '{sid}' cancelled.")
@@ -1660,7 +1957,9 @@ def cmd_extend(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     sid = resolve_session_id(args.session)
-    extend_session(sid, seconds)
+    if not extend_session(sid, seconds):
+        print(f"  Session '{sid}' not found.")
+        sys.exit(1)
     print(f"  Session '{sid}' extended by {args.time}.")
 
 
@@ -1709,6 +2008,67 @@ def _device(args: argparse.Namespace) -> str:
     return "cpu" if getattr(args, "cpu", False) or str(getattr(args, "gpu", "") or "").upper() == "CPU" else "gpu"
 
 
+def _ensure_arch_compatible(image: str, model_name: str, *, explicit: bool, device: str) -> str:
+    """Pre-flight: warn, or switch to a compatible image, when the image's llama.cpp can't load the model.
+
+    Fail-open: unknown answers (offline, no metadata, custom image) keep `image` and the run continues.
+    """
+    if device == "cpu" or not model_name:
+        return image
+    try:
+        from src.compat import check_image_arch
+
+        verdict = check_image_arch(image, model_name, os.environ.get("HF_TOKEN") or None)
+    except Exception:
+        return image
+    if verdict.status != "unsupported":
+        return image
+    if verdict.alternative and not explicit:
+        print(f"  ⚠ {verdict.message} Switching image to {verdict.alternative}.")
+        return verdict.alternative
+    hint = f" Try --image {verdict.alternative}." if verdict.alternative else ""
+    print(f"  ⚠ {verdict.message} The run may fail while loading the model.{hint}")
+    return image
+
+
+def _print_fit_breakdown(model_info: dict[str, Any], gpu_tier: str, cache_type: str, ctx_size: int, tiers: dict[str, dict] | None) -> None:
+    """One line with the parts of the memory estimate (same arithmetic as the TUI's confirmation)."""
+    size = model_info.get("file_size_gb")
+    info = (tiers or GPU_TIERS).get(gpu_tier)
+    if size is None or not info:
+        return
+    from src.sizing import fit_breakdown
+
+    bd = fit_breakdown(float(size), ctx_size, cache_type, info["vram"], model_info.get("dims"), source="selected file")
+    print(f"  Memory: {bd.describe()} ({bd.load * 100:.0f}% of usable on {gpu_tier})")
+
+
+def _ensure_dflash_image(args: argparse.Namespace, device: str = "gpu") -> None:
+    """A DFlash-2 drafter needs mainline llama.cpp: the core rule, so the CLI no longer depends on the TUI adding --image."""
+    from src.providers import UPSTREAM_CUDA_IMAGE
+
+    if device == "cpu" or not getattr(args, "dflash_model", ""):
+        return
+    if getattr(args, "image", "") or os.environ.get("MODSERVE_IMAGE"):
+        return  # explicit image: the user knows
+    os.environ["MODSERVE_IMAGE"] = UPSTREAM_CUDA_IMAGE
+    print(f"  DFlash-2 drafter: using the mainline image {UPSTREAM_CUDA_IMAGE} (no TurboQuant).")
+
+
+def _apply_kv_profile(args: argparse.Namespace, image: str | None) -> None:
+    """--kv-profile -> the cache type that profile means on the image in use (`image=""`: notebook runners)."""
+    profile = getattr(args, "kv_profile", "auto") or "auto"
+    from src.providers import DEFAULT_DOCKER_IMAGE, KV_PROFILES, kv_cache_types_for_image, profile_cache
+
+    if profile == "auto" or profile not in KV_PROFILES:
+        return
+    if image is None:
+        image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
+    cache = profile_cache(profile, kv_cache_types_for_image(image))
+    args.cache_type_k = args.cache_type_v = cache
+    print(f"  KV profile '{KV_PROFILES[profile][0]}' -> {cache} on this image")
+
+
 def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str = "", device: str = "gpu") -> None:
     """Precedence: --image > $MODSERVE_IMAGE > config `docker_image` > built-in default.
 
@@ -1719,6 +2079,7 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
     choice = cli_image or os.environ.get("MODSERVE_IMAGE", "")
     engine = os.environ.get("MODSERVE_ENGINE") or "llamacpp"
     image = resolve_docker_image(model_name, choice, gguf_filename, engine, device)
+    image = _ensure_arch_compatible(image, model_name, explicit=bool(choice and choice.lower() != "auto"), device=device)
     if device == "cpu":
         from src.providers import image_warnings
 
@@ -1730,7 +2091,40 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
 
 _ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"
 _ENGINE_CMD_HELP = "Custom engine start command template; placeholders: {model} {port} {ctx_size} {api_key}"
-_IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; non-turbo images need --cache-type-k q8_0)"
+_CACHE_HELP_K = "KV cache type for K (default: auto = best type the image supports; TheTom fork: turbo4, turbo3, turbo2)"
+_CACHE_HELP_V = _CACHE_HELP_K.replace("for K", "for V")
+_IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; the default mainline image supports q8_0/q4_0/f16 KV only; turbo4/3/2 need a TurboQuant image)"
+
+
+def _add_serve_args(parser: argparse.ArgumentParser) -> None:
+    _add_provider_arg(parser)
+    parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
+    parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
+    parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
+    parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
+    parser.add_argument("--image", default="", help=_IMAGE_HELP)
+    parser.add_argument("--engine", default="", help=_ENGINE_HELP)
+    parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
+    parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
+    parser.add_argument("--api-key", default=os.environ.get("MODSERVE_API_KEY", ""), help="Protect endpoint with Bearer auth (default: $MODSERVE_API_KEY)")
+    parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
+    parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
+    parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
+    parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
+    parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
+    parser.add_argument("--cache-type-k", "--ctk", default=AUTO_CACHE_TYPE, help=_CACHE_HELP_K)
+    parser.add_argument("--kv-profile", choices=("auto", "quality", "balanced", "low", "min"), default="auto", help="KV cache profile: auto (mildest type that fits), quality (f16), balanced (turbo4/q8_0), low (turbo3/q4_0), min (turbo2/q4_0); resolved against the image in use")
+    parser.add_argument("--cache-type-v", "--ctv", default=AUTO_CACHE_TYPE, help=_CACHE_HELP_V)
+    parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
+    parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
+    parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
+    parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (draft-dflash2 with a DFlash-2 drafter via --dflash-model; ngram-mod by default)")
+    parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
+    parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+    parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
+    parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
+    parser.set_defaults(sift=True)
 
 
 def main() -> None:
@@ -1770,65 +2164,15 @@ First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
     auth_parser.set_defaults(func=cmd_auth)
 
     deploy_parser = sub.add_parser("deploy", help="Deploy as a persistent web endpoint (Modal)")
-    _add_provider_arg(deploy_parser)
-    deploy_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
-    deploy_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
-    deploy_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
-    deploy_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
-    deploy_parser.add_argument("--image", default="", help=_IMAGE_HELP)
-    deploy_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
-    deploy_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
-    deploy_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
-    deploy_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
-    deploy_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
-    deploy_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
-    deploy_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    deploy_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
-    deploy_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
-    deploy_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
-    deploy_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
-    deploy_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
-    deploy_parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
-    deploy_parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
-    deploy_parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (use draft-dflash with --dflash-model)")
-    deploy_parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
-    deploy_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
-    deploy_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
-    deploy_parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
-    deploy_parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
-    deploy_parser.set_defaults(sift=True)
+    _add_serve_args(deploy_parser)
     deploy_parser.set_defaults(func=cmd_deploy)
 
     run_parser = sub.add_parser("run", help="Start an inference session")
-    _add_provider_arg(run_parser)
-    run_parser.add_argument("--gguf-model", required=True, help="GGUF model repo (or repo:filename)")
-    run_parser.add_argument("--timeout", default=DEFAULT_TIMEOUT, help=f"Duration: 30m, 1h, 2h, 1d (default: {DEFAULT_TIMEOUT})")
-    run_parser.add_argument("--gpu", default="", help="GPU tier (default: auto): T4, L4, A10G, A100, A100-80GB, H100")
-    run_parser.add_argument("--cpu", action="store_true", help="Run on CPU only (cheapest, slowest)")
-    run_parser.add_argument("--image", default="", help=_IMAGE_HELP)
-    run_parser.add_argument("--engine", default="", help=_ENGINE_HELP)
-    run_parser.add_argument("--engine-cmd", default="", help=_ENGINE_CMD_HELP)
-    run_parser.add_argument("--hf-token", default="", help="Hugging Face token (for gated models)")
-    run_parser.add_argument("--api-key", default="", help="Protect endpoint with Bearer auth")
-    run_parser.add_argument("--session", default="", help="Session name for multiple concurrent models")
-    run_parser.add_argument("--suffix", default="", help="Deployment suffix (changes base URL)")
+    _add_serve_args(run_parser)
     run_parser.add_argument("--keep-alive", action="store_true", help="Keep server running after CLI exits")
-    run_parser.add_argument("--port", type=parse_port, default=8080, help="Container port (default: 8080)")
-    run_parser.add_argument("--ctx-size", type=parse_ctx_size, default=_default_ctx_size(), help="Context window in tokens, supports K suffix (default: config `ctx_size`, else 220k)")
-    run_parser.add_argument("--extra-args", default=_default_extra_args(), help="Extra args appended to the engine command, e.g. \"--rope-scaling yarn --jinja\" (default: config `extra_args`)")
-    run_parser.add_argument("--cache-type-k", "--ctk", default=DEFAULT_CACHE_TYPE_K, help=f"KV cache type for K (default: {DEFAULT_CACHE_TYPE_K}; TheTom fork: turbo4, turbo3, turbo2)")
-    run_parser.add_argument("--cache-type-v", "--ctv", default=DEFAULT_CACHE_TYPE_V, help=f"KV cache type for V (default: {DEFAULT_CACHE_TYPE_V}; TheTom fork: turbo4, turbo3, turbo2)")
-    run_parser.add_argument("--batch-size", type=parse_ctx_size, default=DEFAULT_BATCH_SIZE, help=f"Prompt processing batch size (default: {DEFAULT_BATCH_SIZE}; higher = faster prefill, more VRAM)")
-    run_parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
-    run_parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
-    run_parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (use draft-dflash with --dflash-model)")
-    run_parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
-    run_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
-    run_parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
+    run_parser.add_argument("--capacity-wait", default="3m", help="Colab: keep retrying when Google has no GPU (default: 3m, 0s disables)")
+    run_parser.add_argument("--fallback-gpu", default="", help="Colab: GPUs to try when the requested one is unavailable, e.g. L4,T4 (default: auto = every other GPU the model fits; none disables)")
     run_parser.add_argument("--ignore-sleep", action="store_true", help="Ignore system sleep/idle — keep session alive")
-    run_parser.add_argument("--sift", dest="sift", action="store_true", help=argparse.SUPPRESS)
-    run_parser.add_argument("--no-sift", dest="sift", action="store_false", help="Disable ContextSift prompt compression (default: enabled)")
-    run_parser.set_defaults(sift=True)
     run_parser.set_defaults(func=cmd_run)
 
     ps_parser = sub.add_parser("ps", help="List active sessions")
@@ -1851,9 +2195,455 @@ First time? Run:  %(prog)s auth --provider modal   (or colab, kaggle)
     extend_parser.add_argument("--time", "-t", default="30m", help="Duration to extend: 30m, 1h, 2h (default: 30m)")
     extend_parser.set_defaults(func=cmd_extend)
 
+    launch_parser = sub.add_parser("launch", help="Open a coding agent connected to an active session")
+    launch_parser.add_argument("agent", help="Agent preset name (e.g. opencode)")
+    launch_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Session name (default: current)")
+    launch_parser.add_argument("--no-wrap", action="store_true", help="Run agent directly without tmux status bar")
+    launch_parser.set_defaults(func=cmd_launch)
+
+    status_line_parser = sub.add_parser("status-line", help="Print a single-line status summary for tmux")
+    status_line_parser.add_argument("sid", help="Session id")
+    status_line_parser.add_argument("--tmux", action="store_true", help="Format color markers for tmux status bar")
+    status_line_parser.set_defaults(func=cmd_status_line)
+
+    up_parser = sub.add_parser("up", help="Start or reuse a session and optionally open a coding agent")
+    up_parser.add_argument("project_dir", nargs="?", default=".", help="Project directory (default: .)")
+    _add_provider_arg(up_parser)
+    up_parser.add_argument("--model", default="", help="Model repo (or repo:filename)")
+    up_parser.add_argument("--gpu", default="", help="GPU tier: T4, L4, A10G, A100, A100-80GB, H100")
+    up_parser.add_argument("--timeout", default="", help="Duration: 30m, 1h, 2h, 1d")
+    up_parser.add_argument("--agent", default="", help="Agent to launch (opencode or none)")
+    up_keep_group = up_parser.add_mutually_exclusive_group()
+    up_keep_group.add_argument("--keep", action="store_true", help="Keep session alive after agent exits")
+    up_keep_group.add_argument("--stop", action="store_true", help="Stop session after agent exits")
+    up_parser.add_argument("--no-wrap", action="store_true", help="Run agent directly without tmux status bar")
+    up_parser.add_argument("--reuse", action="store_true", help="Reuse an existing compatible live session")
+    up_parser.add_argument("--yes", "-y", action="store_true", help="Do not ask before starting a billable session")
+    up_parser.set_defaults(func=cmd_up)
+
+    pb_parser = sub.add_parser("publish-binary", help="Publish the llama-server compiled in a live Colab session to your binary cache")
+    pb_parser.add_argument("--session", default=DEFAULT_SESSION_ID, help="Colab session name (default: current)")
+    pb_parser.add_argument("--repo", default="", help="Private Hugging Face repo (default: config `bin_repo`, see /bin_repo in the TUI)")
+    pb_parser.add_argument("--fork", choices=("upstream", "turbo", "dory"), default="upstream", help="Which llama.cpp fork the binary was built from")
+    pb_parser.set_defaults(func=cmd_publish_binary)
+
     args = parser.parse_args()
     _apply_engine(args)
     args.func(args)
+
+
+def _record_session_agent(sid: str, agent: str) -> None:
+    try:
+        from src.local_sessions import load_local_sessions, update_local_session
+
+        if sid in load_local_sessions():
+            update_local_session(sid, agent=agent)
+            return
+    except Exception:
+        pass
+    try:
+        sessions = get_sessions()
+        record = sessions.get(sid)
+        if isinstance(record, dict):
+            sessions[sid] = {**record, "agent": agent}
+    except Exception:
+        pass
+
+
+def _env_ctx_size() -> int:
+    """Parse MODSERVE_CTX_SIZE (accepts K suffix) or fall back to config default."""
+    raw = os.environ.get("MODSERVE_CTX_SIZE", "").strip()
+    if not raw:
+        return _default_ctx_size()
+    try:
+        ctx = parse_ctx_size(raw)
+    except ValueError:
+        sys.exit(f"Invalid MODSERVE_CTX_SIZE {raw!r}. Use a token count such as 32k or 32768.")
+    if ctx <= 0:
+        sys.exit(f"Invalid MODSERVE_CTX_SIZE {raw!r}. Context size must be positive.")
+    return ctx
+
+
+def _session_deadline(record: dict[str, Any], *, default_timeout: float = 0.0) -> float:
+    """Effective expiry epoch seconds for a session record (0 if unknown)."""
+    started = float(record.get("started_at") or record.get("created_at") or 0.0)
+    timeout = float(record.get("timeout") or default_timeout or 0.0)
+    base = (started + timeout) if (started > 0 and timeout > 0) else 0.0
+    expires_at = float(record.get("expires_at") or 0.0)
+    extended_until = float(record.get("extended_until") or 0.0)
+    return max(expires_at or base, extended_until)
+
+
+def _session_endpoint(sid: str) -> tuple[str, str, str, int] | None:
+    """(base_url, api_key, model_id, ctx_size) of a running session record, or None."""
+    record = get_running_session(sid)
+    if not isinstance(record, dict) or record.get("cancelled"):
+        return None
+    url = session_url_from_record(sid, record)
+    if not url:
+        return None
+    return url, str(record.get("api_key", "")), str(record.get("model_id", DEFAULT_MODEL_ID)), int(record.get("ctx_size", _default_ctx_size()))
+
+
+def cmd_launch(args: argparse.Namespace) -> None:
+    from src.agents import AGENT_PRESETS, Endpoint, build_launch_spec, check_agent_binary, launch_agent, status_line_command
+
+    agent_name = args.agent
+    if agent_name not in AGENT_PRESETS:
+        available = ", ".join(sorted(AGENT_PRESETS))
+        sys.exit(f"Unknown agent {agent_name!r}. Available: {available}")
+
+    preset = AGENT_PRESETS[agent_name]
+    if check_agent_binary(preset) is None:
+        print(f"Agent {preset.name!r} binary {preset.binary!r} not found.")
+        print(preset.install_hint)
+        sys.exit(1)
+
+    sid = args.session or DEFAULT_SESSION_ID
+    base_url = os.environ.get("MODSERVE_BASE_URL", "")
+    api_key = os.environ.get("MODSERVE_API_KEY", "")
+    model_id = os.environ.get("MODSERVE_MODEL_ID", DEFAULT_MODEL_ID)
+    ctx_size = _env_ctx_size()
+    if not base_url:  # no explicit endpoint: use the running session's record
+        found = _session_endpoint(sid)
+        if found:
+            base_url, api_key, model_id, ctx_size = found
+
+    if not base_url:
+        sys.exit(f"No active endpoint URL found for session {sid!r}. Start one with `modserve run`/`modserve up`, or set MODSERVE_BASE_URL.")
+
+    endpoint = Endpoint(
+        base_url=base_url,
+        api_key=api_key,
+        model_id=model_id,
+        ctx_size=ctx_size,
+    )
+    spec = build_launch_spec(agent_name, endpoint, pathlib.Path.cwd())
+    _record_session_agent(sid, agent_name)
+    rc = launch_agent(
+        spec,
+        use_tmux=not getattr(args, "no_wrap", False),
+        status_line_cmd=status_line_command(sid),
+    )
+    if rc != 0:
+        sys.exit(rc)
+
+
+def cmd_publish_binary(args: argparse.Namespace) -> None:
+    from src.providers import load_config
+    from src.providers.colab import ColabProvider
+
+    repo = (args.repo or os.environ.get("MODSERVE_BIN_REPO") or str(load_config().get("bin_repo") or "")).strip()
+    if not repo:
+        sys.exit("No cache repo: pass --repo user/modserve-bin, or set it once with /bin_repo in the TUI (or MODSERVE_BIN_REPO).")
+    token = get_default_hf_token()
+    if not token:
+        sys.exit("A Hugging Face token with write access is needed (set HF_TOKEN).")
+    print(f"  Publishing the llama-server of Colab session {args.session!r} ({args.fork}) to {repo} (private)...")
+    rc = ColabProvider().publish_binary(args.session, repo, token, args.fork)
+    sys.exit(rc)
+
+
+def cmd_status_line(args: argparse.Namespace) -> None:
+    from src.agents import format_status_line
+
+    sid = args.sid
+    color_mode = "tmux" if getattr(args, "tmux", False) else "ansi"
+    record = get_running_session(sid)
+
+    if not record:  # Colab/Kaggle runs are not stored as sessions, and a Modal one may be gone: do not claim "0m left"
+        dot = "#[fg=yellow]○#[default]" if color_mode == "tmux" else "\033[33m○\033[0m"
+        print(f"{dot} {sid} · session not found (not a Modal session, or already stopped)")
+        return
+    if record.get("cancelled"):
+        model = str(record.get("model_id", sid))
+        provider = str(record.get("provider", "modal"))
+        gpu = str(record.get("gpu", ""))
+        total = float(record.get("timeout", DEFAULT_TIMEOUT_SECS))
+        ctx_size = int(record.get("ctx_size", _default_ctx_size()))
+        print(
+            format_status_line(
+                model, provider, gpu, 0.0, total, 0.0, ctx_size,
+                agent=str(record.get("agent", "")),
+                alive=False,
+                color_mode=color_mode,
+            )
+        )
+        return
+
+    model = str(record.get("model_id", sid))
+    provider = str(record.get("provider", "modal"))
+    gpu = str(record.get("gpu", ""))
+    total = float(record.get("timeout", DEFAULT_TIMEOUT_SECS))
+    now = time.time()
+    started_at = float(record.get("started_at") or record.get("created_at") or 0.0)
+    elapsed = max(0.0, now - started_at) if started_at > 0 else 0.0
+    deadline = _session_deadline(record, default_timeout=total)
+    if deadline > 0:
+        remaining = max(0.0, deadline - now)
+        expired = now >= deadline
+        if started_at > 0:
+            total = max(total, deadline - started_at)
+    else:
+        remaining = total
+        expired = False
+    from src.providers import PROVIDERS
+
+    info = PROVIDERS[provider].info if provider in PROVIDERS else None
+    tiers = info.gpu_tiers if info else GPU_TIERS
+    cost_unit = info.cost_unit if info else "usd"
+    hourly = tier_cost(tiers.get(gpu, {})) if gpu else 0.0
+    est_cost = hourly * (elapsed / 3600.0)
+    ctx_size = int(record.get("ctx_size", _default_ctx_size()))
+    agent = str(record.get("agent", ""))
+    print(
+        format_status_line(
+            model, provider, gpu, remaining, total, est_cost, ctx_size,
+            agent=agent,
+            alive=True,
+            color_mode=color_mode,
+            cost_unit=cost_unit,
+            expired=expired,
+        )
+    )
+
+
+def _find_reusable_session(model: str = "", gpu: str = "", provider: str = "") -> tuple[str, dict[str, Any]] | None:
+    from src.local_sessions import load_local_sessions
+
+    candidates: list[tuple[str, Any]] = list(load_local_sessions().items())
+    try:
+        sessions = get_sessions()
+        candidates += [(str(sid), sessions.get(sid)) for sid in sessions.keys()]
+    except Exception:
+        pass
+    now = time.time()
+    wanted = model.split(":", 1)[0]  # `--model repo:file.gguf` names the repo plus a file; sessions store the repo
+    for sid, record in candidates:
+        if not isinstance(record, dict) or record.get("cancelled"):
+            continue
+        rec_provider = str(record.get("provider") or "modal")
+        if provider and rec_provider != provider:
+            continue
+        if not record.get("url") and (rec_provider in ("colab", "kaggle") or "pid" in record):
+            continue  # a notebook session whose tunnel is not up yet has no endpoint to reuse
+        deadline = _session_deadline(record)
+        if deadline > 0 and now >= deadline:
+            continue  # expired keep-alive record
+        if wanted and record.get("model_id") != wanted:
+            continue
+        if gpu and str(record.get("gpu", "")).upper() != gpu.upper():
+            continue
+        return str(sid), record
+    return None
+
+
+def _wait_endpoint(base_url: str, api_key: str, timeout: float = 900) -> None:
+    """Block until /v1/models answers (a cold start downloads and loads the model) before opening the agent."""
+    import urllib.request
+
+    from src.agents import normalize_base_url
+
+    request = urllib.request.Request(
+        normalize_base_url(base_url) + "/models", headers={"Authorization": f"Bearer {api_key}"}
+    )
+    print("  Waiting for the model to load...", flush=True)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(request, timeout=30) as resp:  # noqa: S310 (the user's own endpoint)
+                if resp.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(5)
+    sys.exit(f"  The endpoint did not answer within {int(timeout // 60)} min. Check: modal app logs")
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    from src.agents import (
+        AGENT_PRESETS,
+        Endpoint,
+        build_launch_spec,
+        check_agent_binary,
+        launch_agent,
+        resolve_launch_config,
+        status_line_command,
+    )
+    from src.providers import PROVIDER_ENV_VAR, load_default_provider
+
+    project_dir = pathlib.Path(args.project_dir).resolve()
+    cli_overrides = {
+        "provider": (getattr(args, "provider", None) or os.environ.get(PROVIDER_ENV_VAR, "").strip().lower() or None),
+        "model": getattr(args, "model", None) or None,
+        "gpu": getattr(args, "gpu", None) or None,
+        "timeout": getattr(args, "timeout", None) or None,
+        "agent": getattr(args, "agent", None) or None,
+    }
+    try:
+        cfg = resolve_launch_config(
+            cli_overrides,
+            project_dir,
+            defaults={
+                "provider": load_default_provider() or "modal",  # `modserve use <provider>` is respected, like `run`
+                "timeout": DEFAULT_TIMEOUT,
+                "agent": "none",
+            },
+        )
+    except ValueError as exc:
+        sys.exit(f"  {exc}")
+    toml_file = project_dir / ".modserve.toml"
+    if toml_file.is_file():  # these values come from the project: say so before anything can bill
+        shown = ", ".join(f"{k}={cfg[k]}" for k in ("provider", "model", "gpu", "timeout", "agent") if cfg.get(k))
+        print(f"  Settings from {toml_file}: {shown}")
+    provider = str(cfg.get("provider", "modal"))
+    agent_wanted = str(cfg.get("agent", "none") or "none")
+    from src.providers import PROVIDERS as _PROVIDERS
+
+    info_wanted = _PROVIDERS[provider].info if provider in _PROVIDERS else None
+    is_external = info_wanted is not None and info_wanted.external_runner
+    if agent_wanted != "none":  # fail before a billable session starts, not after
+        if agent_wanted not in AGENT_PRESETS:
+            sys.exit(f"Unknown agent {agent_wanted!r}. Available: {', '.join(sorted(AGENT_PRESETS))}, none")
+        preset_wanted = AGENT_PRESETS[agent_wanted]
+        if check_agent_binary(preset_wanted) is None:
+            print(f"Agent {preset_wanted.name!r} binary {preset_wanted.binary!r} not found.")
+            print(preset_wanted.install_hint)
+            sys.exit(1)
+        if is_external:
+            sys.exit(
+                f"`up --agent` supports Modal only: {info_wanted.display_name} runs inside a blocking notebook session. "
+                f"Start it with `modserve run --provider {provider} ...` (or the TUI), then press `a` for the agent."
+            )
+    model = str(cfg.get("model", ""))
+    gpu = str(cfg.get("gpu", ""))
+    timeout = str(cfg.get("timeout", DEFAULT_TIMEOUT))
+    agent = str(cfg.get("agent", "none") or "none")
+    sid = getattr(args, "session", None) or DEFAULT_SESSION_ID
+
+    base_url = os.environ.get("MODSERVE_BASE_URL", "")
+    api_key = os.environ.get("MODSERVE_API_KEY", "")
+    ctx_size = _env_ctx_size()
+    record: dict[str, Any] | None = None
+    started_now = False
+    if not base_url and getattr(args, "reuse", False):
+        found = _find_reusable_session(model=model, gpu=gpu, provider=provider)
+        if found is not None:
+            sid, record = found
+            base_url = session_url_from_record(sid, record)
+            if not base_url:  # nothing to connect to (e.g. Modal workspace unknown): start a fresh session instead
+                record = None
+            else:
+                api_key = str(record.get("api_key", api_key))
+                model = str(record.get("model_id", model))
+                ctx_size = int(record.get("ctx_size", ctx_size))
+
+    if not base_url and record is None:
+        if not model:
+            print(f"Resolved config for {project_dir}: provider={provider} model=(default) gpu={gpu or 'auto'} timeout={timeout}")
+            sys.exit("No active session found and no --model provided. Pass --model <repo> or configure .modserve.toml.")
+        if not api_key:  # a NEW endpoint is public: protect it (never invent a key for an endpoint that already exists)
+            import secrets
+
+            api_key = secrets.token_urlsafe(24)
+            print(f"  Generated an API key for this endpoint: {api_key}")
+        run_args = argparse.Namespace(
+            provider=provider,
+            gguf_model=model,
+            timeout=timeout,
+            gpu=gpu,
+            cpu=gpu.upper() == "CPU",
+            image="",
+            engine="",
+            engine_cmd="",
+            hf_token=os.environ.get("HF_TOKEN", ""),
+            api_key=api_key,
+            session=sid,
+            suffix="",
+            keep_alive=not is_external,
+            port=8080,
+            ctx_size=ctx_size,
+            extra_args=_default_extra_args(),
+            cache_type_k=AUTO_CACHE_TYPE,
+            cache_type_v=AUTO_CACHE_TYPE,
+            kv_profile="auto",
+            batch_size=DEFAULT_BATCH_SIZE,
+            ubatch_size=DEFAULT_UBATCH_SIZE,
+            dflash_model="",
+            spec_type="ngram-mod",
+            spec_draft_n_max=7,
+            yes=bool(getattr(args, "yes", False)),  # `up` reads a project file: the plan and cost are confirmed unless --yes
+            force=False,
+            capacity_wait="3m",
+            fallback_gpu="",
+            ignore_sleep=False,
+            sift=True,
+        )
+        cmd_run(run_args)
+        started_now = True
+        started = get_running_session(sid)  # checks local_sessions (Colab/Kaggle) and Modal Dict
+        if isinstance(started, dict):
+            record = started
+            base_url = session_url_from_record(sid, record)
+            api_key = str(record.get("api_key", api_key))
+            ctx_size = int(record.get("ctx_size", ctx_size))
+
+    if not agent or agent == "none":
+        print(f"Session {sid!r} ready: {base_url or '(API-only)'}")
+        return
+
+    if agent not in AGENT_PRESETS:
+        available = ", ".join(sorted(AGENT_PRESETS))
+        sys.exit(f"Unknown agent {agent!r}. Available: {available}")
+
+    preset = AGENT_PRESETS[agent]
+    if check_agent_binary(preset) is None:
+        print(f"Agent {preset.name!r} binary {preset.binary!r} not found.")
+        print(preset.install_hint)
+        sys.exit(1)
+
+    if not base_url:
+        sys.exit(f"No active endpoint URL found for session {sid!r}. Set MODSERVE_BASE_URL or start a session first.")
+
+    endpoint = Endpoint(
+        base_url=base_url,
+        api_key=api_key,
+        model_id=model or DEFAULT_MODEL_ID,
+        ctx_size=ctx_size,
+    )
+    if started_now and not is_external:
+        _wait_endpoint(endpoint.base_url, endpoint.api_key)
+
+    while True:
+        spec = build_launch_spec(agent, endpoint, project_dir)
+        _record_session_agent(sid, agent)
+        launch_agent(
+            spec,
+            use_tmux=not getattr(args, "no_wrap", False),
+            status_line_cmd=status_line_command(sid),
+        )
+        if getattr(args, "stop", False):
+            cancel_modal_session(sid)
+            return
+        if getattr(args, "keep", False) or not sys.stdin.isatty():
+            return
+        choice = input("[k] keep session · [s] stop · [r] reopen · [m] switch agent > ").strip().lower()
+        if choice == "s":
+            cancel_modal_session(sid)
+            return
+        if choice == "r":
+            continue
+        if choice == "m":
+            print(f"Available agents: {', '.join(sorted(AGENT_PRESETS))}")
+            next_agent = input("Agent name (empty to keep session): ").strip()
+            if not next_agent:
+                return
+            if next_agent in AGENT_PRESETS:
+                agent = next_agent
+                continue
+            print(f"Unknown agent {next_agent!r}; keeping session.")
+            return
+        return
 
 
 if __name__ == "__main__":
