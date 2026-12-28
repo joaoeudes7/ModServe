@@ -64,6 +64,23 @@ class ModalProvider:
             return False
         return True
 
+    def is_authenticated(self) -> bool:
+        return has_modal_credentials()
+
+    def balance(self) -> dict[str, str]:
+        from datetime import datetime, timezone
+
+        try:
+            from modal.billing import workspace_billing_report
+
+            now = datetime.now(timezone.utc)
+            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            items = workspace_billing_report(start=start, end=now, resolution="d")
+            spent = f"${sum(float(i['cost']) for i in items):.2f} this month"
+        except Exception:
+            return {}
+        return {"spent": spent} if spent else {}
+
     def auth(self) -> None:
         cli = self.info.find_cli() or "modal"
         subprocess.run([cli, *self.info.login_cmd[1:]])

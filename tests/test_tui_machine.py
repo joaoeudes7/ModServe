@@ -1268,6 +1268,57 @@ def test_colab_fallback_settings_order_and_confirm_text(monkeypatch, tmp_path) -
     asyncio.run(_run())
 
 
+def test_gpu_fallback_settings_saved_per_provider(monkeypatch, tmp_path) -> None:
+    import json
+
+    from textual.widgets import Select, SelectionList
+
+    from src.providers import load_provider_config, resolve_gpu_fallback_setting
+    from src.tui.app import ModserveApp, SettingsScreen
+
+    monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
+    monkeypatch.delenv("MODSERVE_GPU_FALLBACK", raising=False)
+    (tmp_path / "config.json").write_text(json.dumps({"gpu_fallback": "L4,T4"}))
+    monkeypatch.setattr(ModserveApp, "action_load_trending", lambda self, silent=False: None)
+    monkeypatch.setattr(ModserveApp, "refresh_balances", lambda self, **kw: None)
+
+    async def _run() -> None:
+        app = ModserveApp()
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            app.push_screen(SettingsScreen("runpod"))
+            await pilot.pause(0.1)
+            colab_mode = app.screen.query_one("#colab-fallback-mode", Select)
+            runpod_mode = app.screen.query_one("#runpod-fallback-mode", Select)
+            # The legacy global key belongs to Colab, not RunPod.
+            assert colab_mode.value == "custom"
+            assert app.screen._fallback_orders["colab"] == ["L4", "T4"]
+            assert runpod_mode.value == "auto"
+
+            runpod_mode.value = "custom"
+            await pilot.pause()
+            runpod_sel = app.screen.query_one("#runpod-fallback-select", SelectionList)
+            runpod_sel.select("RTX 4090")
+            await pilot.pause()
+            runpod_sel.select("H100")
+            await pilot.pause()
+            app.screen.action_save()
+            await pilot.pause()
+
+            assert load_provider_config("runpod")["gpu_fallback"] == "RTX 4090,H100"
+            assert load_provider_config("colab")["gpu_fallback"] == "L4,T4"
+            assert json.loads((tmp_path / "config.json").read_text())["gpu_fallback"] == "L4,T4"
+            assert resolve_gpu_fallback_setting("", "runpod") == ("config", "custom", ("RTX 4090", "H100"), ())
+            assert resolve_gpu_fallback_setting("", "colab") == ("config", "custom", ("L4", "T4"), ())
+
+            app.push_screen(SettingsScreen("colab"))
+            await pilot.pause(0.1)
+            assert app.screen._fallback_orders["runpod"] == ["RTX 4090", "H100"]
+            assert app.screen._fallback_orders["colab"] == ["L4", "T4"]
+
+    asyncio.run(_run())
+
+
 def test_outdated_cli_is_marked_on_connect_and_updated_only_on_keypress(monkeypatch) -> None:
     from src.providers.updates import CliUpdate
     from src.tui import app as tui_app

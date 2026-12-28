@@ -40,6 +40,7 @@ KAGGLE_INFO = ProviderInfo(
     gpu_tiers=KAGGLE_GPU_TIERS,
     cost_unit="free",
     external_runner=True,
+    uses_docker_image=False,
     max_timeout_secs=12 * 3600,
     login_cmd=("kaggle", "auth", "login"),
     pip_package="kaggle",
@@ -305,6 +306,19 @@ class KaggleProvider:
             print("  Note: Phone verification is required on Kaggle for GPU + Internet access.")
             return False
         return True
+
+    def is_authenticated(self) -> bool:
+        return self._has_credentials()
+
+    def balance(self) -> dict[str, str]:
+        quota = self.quota()
+        if not quota:
+            return {"balance": "~30h GPU/wk"}
+        resets = reset_in(quota["refresh_at"])
+        return {
+            "spent": f"{quota['used']:.1f}h this week",
+            "balance": f"{quota['remaining']:.1f}h GPU" + (f" · resets in {resets}" if resets else ""),
+        }
 
     def auth(self) -> None:
         if not self.check_available():

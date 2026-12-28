@@ -1,6 +1,7 @@
 """VRAM sizing shared by the CLI and the TUI (no Modal/Textual imports)."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,16 +53,39 @@ def vram_load(required_gb: float, machine_vram_gb: float) -> float:
 # --- machine tiers (a provider's ``info.gpu_tiers``) ---------------------------------------------
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def tier_cost(tier: dict[str, Any]) -> float:
-    """Comparable hourly cost: USD (Modal), compute units (Colab), 0 for free tiers."""
-    return float(tier.get("cost_per_hour", tier.get("cu_per_hour", 0.0)))
+    """Comparable hourly cost: USD (Modal), compute units (Colab), 0 for free tiers; inf = unknown price."""
+    usd = tier.get("cost_per_hour")
+    if usd is not None:
+        number = _finite_number(usd)
+        return number if number is not None and number >= 0 else float("inf")
+    cu = tier.get("cu_per_hour")
+    if cu is not None:
+        number = _finite_number(cu)
+        return number if number is not None and number >= 0 else float("inf")
+    return float("inf")
 
 
 def tier_price(tier: dict[str, Any]) -> str:
-    if "cost_per_hour" in tier:
-        return f"${tier['cost_per_hour']:.2f}/h"
-    cu = tier.get("cu_per_hour", 0.0)
-    return f"~{cu:.1f} CUs/h" if cu else "free quota"
+    usd = _finite_number(tier.get("cost_per_hour"))
+    if tier.get("cost_per_hour") is not None:
+        return f"${usd:.2f}/h" if usd is not None and usd >= 0 else "price unknown"
+    cu = _finite_number(tier.get("cu_per_hour"))
+    if tier.get("cu_per_hour") is not None:
+        if cu is None or cu < 0:
+            return "price unknown"
+        return f"~{cu:.1f} CUs/h" if cu else "free quota"
+    return "price unknown"
 
 
 def sorted_tiers(tiers: dict[str, dict[str, Any]], include_cpu: bool = True) -> list[tuple[str, dict[str, Any]]]:

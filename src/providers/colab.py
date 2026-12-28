@@ -40,6 +40,8 @@ COLAB_INFO = ProviderInfo(
     gpu_tiers=COLAB_GPU_TIERS,
     cost_unit="cu",
     external_runner=True,
+    supports_gpu_fallback=True,
+    uses_docker_image=False,
     pip_package="google-colab-cli",
     version_args=("version",),
     login_cmd=("colab", "usage"),  # triggers Google OAuth on first call
@@ -167,6 +169,15 @@ class ColabProvider:
         if not self.check_available():
             return False
         return True
+
+    def is_authenticated(self) -> bool:
+        return True  # google-colab-cli manages OAuth2/ADC on first call
+
+    def balance(self) -> dict[str, str]:
+        from src.preflight import colab_balance
+
+        balance = colab_balance()
+        return {"balance": f"{balance:.2f} CU"} if balance is not None else {}
 
     def auth(self) -> None:
         if not self.check_available():

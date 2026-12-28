@@ -20,25 +20,25 @@ Keep in mind with ModServe: there is a cold start; a Modal container stays up (a
 
 ## Providers
 
-Select a provider explicitly with `--provider modal|colab|kaggle`, via `MODSERVE_PROVIDER`, or save a default with `modserve use <provider>`:
+Select a provider explicitly with `--provider modal|colab|kaggle|runpod|vast`, via `MODSERVE_PROVIDER`, or save a default with `modserve use <provider>`:
 
 ```bash
-modserve providers          # Compare Modal, Google Colab and Kaggle
+modserve providers          # Compare Modal, Google Colab, Kaggle, RunPod and Vast.ai
 modserve use modal          # Save default provider in ~/.config/modserve/config.json
 modserve usage --provider colab
 ```
 
-| Aspect | Modal (`modal`) | Google Colab (`colab`) | Kaggle (`kaggle`) |
-|---|---|---|---|
-| Focus | Serverless APIs, jobs & deploy (scale-to-zero, Volumes) | Interactive notebooks & rapid experimentation (via `google-colab-cli`) | Script kernels on the free weekly quota (via `kaggle` CLI) |
-| Free tier / credits | Starter ($0/mo) with $30/mo free credits | Free ($0/mo), dynamic quota (usually T4) | Free, 30 GPU hours/week (`kaggle quota`) |
-| Paid plans | Pay-per-second (GPU + CPU + RAM only while running) | PAYG ($9.99/100 CUs, $49.99/500 CUs); Pro ($9.99/mo, 100 CUs); Pro+ ($49.99/mo, 600 CUs) | None |
-| Idle behavior | Auto scale-to-zero (no charge when idle) | Disconnects on inactivity (up to 12h Free; background up to 24h Pro+) | Runs until `--timeout` or the server exits |
-| GPUs | T4 ($0.59/h), L4 ($0.80/h), A10G ($0.99/h), A100 ($2.19–$2.69/h), H100 (~$3.95–$4.29/h), H200, B200 | T4 (~1.2–2 CUs/h), V100/A100 (~4–13+ CUs/h), L4/H100 prioritized on paid tiers | 2×T4 (32 GB) or CPU |
-| Credit expiry | Free credits renew monthly | Purchased/monthly Compute Units expire in 90 days | Quota resets weekly |
-| `deploy` / `extend` / Volumes | Yes | No (interactive/ephemeral sessions) | No |
+| Aspect | Modal (`modal`) | Google Colab (`colab`) | Kaggle (`kaggle`) | RunPod (`runpod`) | Vast.ai (`vast`) |
+|---|---|---|---|---|---|
+| Focus | Serverless APIs, jobs & deploy (scale-to-zero, Volumes) | Interactive notebooks & rapid experimentation (via `google-colab-cli`) | Script kernels on the free weekly quota (via `kaggle` CLI) | On-demand GPU Pods via REST API v2 (Docker images, per-second billing) | On-demand marketplace GPU instances via REST API (Docker images, per-second billing) |
+| Free tier / credits | Starter ($0/mo) with $30/mo free credits | Free ($0/mo), dynamic quota (usually T4) | Free, 30 GPU hours/week (`kaggle quota`) | None ($0/mo); prepaid account balance | None; prepaid account credit |
+| Paid plans | Pay-per-second (GPU + CPU + RAM only while running) | PAYG ($9.99/100 CUs, $49.99/500 CUs); Pro ($9.99/mo, 100 CUs); Pro+ ($49.99/mo, 600 CUs) | None | Pay-per-second Pods (GPU + container disk while running) | Pay-per-second instances (GPU + allocated disk storage + bandwidth) |
+| Idle behavior | Auto scale-to-zero (no charge when idle) | Disconnects on inactivity (up to 12h Free; background up to 24h Pro+) | Runs until `--timeout` or the server exits | Pod keeps billing until deleted; `run` deletes it on exit/timeout | Stopped instances keep billing storage; `run` destroys them on exit/timeout |
+| GPUs | T4 ($0.59/h), L4 ($0.80/h), A10G ($0.99/h), A100 ($2.19–$2.69/h), H100 (~$3.95–$4.29/h), H200, B200 | T4 (~1.2–2 CUs/h), V100/A100 (~4–13+ CUs/h), L4/H100 prioritized on paid tiers | 2×T4 (32 GB) or CPU | RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100-80GB, H100 (live catalog prices) | RTX 4060 Ti, RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100 40/80GB, H100 80GB (live offer prices) |
+| Credit expiry | Free credits renew monthly | Purchased/monthly Compute Units expire in 90 days | Quota resets weekly | Prepaid balance does not expire; Pods stop at $0 balance | Prepaid credit does not expire |
+| `deploy` / `extend` / Volumes | Yes | No (interactive/ephemeral sessions) | No | No | No |
 
-> **Practical summary:** Use `modal` for persistent OpenAI-compatible APIs (serverless deploy, scale-to-zero, Volumes, $30/mo free credits). Use `colab` for quick interactive experiments via Google's official `google-colab-cli` (`colab`), and `kaggle` for free batch GPU time (no custom images; phone verification required for GPU and internet). Machines, fit and value: [docs/MACHINES.md](docs/MACHINES.md). Engines and images: [docs/ENGINES.md](docs/ENGINES.md).
+> **Practical summary:** Use `modal` for persistent OpenAI-compatible APIs (serverless deploy, scale-to-zero, Volumes, $30/mo free credits). Use `colab` for quick interactive experiments via Google's official `google-colab-cli` (`colab`), and `kaggle` for free batch GPU time (no custom images; phone verification required for GPU and internet). Use `runpod` for paid on-demand Docker Pods: `run` creates a Pod, waits for health, and deletes it on exit, timeout or signal; `ps` and `cancel` manage leftover Pods. Pods bill until deleted. The proxy URL is public and has a 100 s timeout, so an endpoint API key is required. Use `vast` for marketplace instances: `run` picks the cheapest suitable offer, rents it, waits for health through a cloudflared HTTPS tunnel, and destroys it on exit, timeout or signal; `ps` and `cancel` manage leftover instances. Instances bill until destroyed. This provider has not been tested with a real paid instance. Machines, fit and value: [docs/MACHINES.md](docs/MACHINES.md). Engines and images: [docs/ENGINES.md](docs/ENGINES.md).
 
 ## Install
 
@@ -102,6 +102,53 @@ Run `modserve auth` once, or export Modal credentials:
 export MODAL_TOKEN_ID=...
 export MODAL_TOKEN_SECRET=...
 ```
+
+For RunPod, create an API key at `https://console.runpod.io/user/credentials` (scopes: `pods:write`, `pods:read`, `catalog:read`, `billing:read`) and either export it or save it with `modserve auth --provider runpod`:
+
+```bash
+export RUNPOD_API_KEY=...
+```
+
+### RunPod Pods
+
+```bash
+modserve run --provider runpod --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu "RTX 4090" --timeout 2h
+modserve ps --provider runpod
+modserve cancel --provider runpod --session <pod-id-or-session>
+modserve open --provider runpod --session <pod-id-or-session>
+```
+
+- `run` refreshes the GPU catalog/prices, enforces a max hourly price, builds the Docker image and server command, creates one Pod, waits for its health endpoint, prints the public URL (`https://<pod-id>-<port>.proxy.runpod.net`), and deletes the Pod on normal exit, timeout, Ctrl+C, SIGTERM/SIGHUP or a failed health check. An in-Pod watchdog also attempts deletion at the timeout.
+- The proxy URL is public, so an endpoint API key is mandatory. `run` generates one if `--api-key`/`MODSERVE_API_KEY` is empty and passes it as `LLAMA_API_KEY`; `--hf-token` becomes `HF_TOKEN`.
+- Prices come from the live catalog (secure price, else community). Default ceilings are $0.80/h for ≤24 GB VRAM, $1.50/h for ≤48 GB and $4.00/h above that. Override with `--max-price USD` or `max_price` in the RunPod provider config / global config.
+- `--fallback-gpu`/`auto` tries other fitting, available GPUs when placement fails with 400/403. `deploy`, `extend` and `--keep-alive` are not supported: a Pod keeps billing until deleted, and `run` manages the Pod while it is alive.
+- GPU tiers: RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100-80GB, H100. Tiers missing from the live catalog are dropped.
+- RunPod public proxy requests time out after 100 s.
+- This provider has not been tested with a real paid Pod.
+
+For Vast.ai, create an API key at `https://cloud.vast.ai/manage-keys/` and either export it or save it with `modserve auth --provider vast`:
+
+```bash
+export VAST_API_KEY=...
+```
+
+### Vast.ai instances
+
+```bash
+modserve run --provider vast --gguf-model Qwen/Qwen3.5-4B-GGUF --gpu "RTX 4090" --api-key <secret> --timeout 2h
+modserve ps --provider vast
+modserve cancel --provider vast --session <instance-id-or-session>
+modserve open --provider vast --session <instance-id-or-session>
+```
+
+- `run` searches Vast.ai offers (`POST /api/v0/bundles`, up to 1000 results) and selects the first ranked offer. Filters: supported LLM GPUs only, 1 GPU, ≥16 GB VRAM, enough VRAM for the model, enough disk (default 50 GB), CUDA compatible with the image (12.8 for RTX 5090), `rentable`, verified, reliability ≥0.98, a direct port, and an all-in hourly price at or under the ceiling. Offers are ranked by estimated session total (GPU + storage for the whole timeout, plus model download time and `inet_down_cost`), then hourly price, then higher reliability. Offers that vanish or fail the health check are skipped, up to 5 rent attempts.
+- The hourly search price (`dph_total`) already includes storage for the requested disk size. `run` shows GPU, region and cost (GPU + storage per hour, plus transfer estimate and session total when the model size is known), then asks for confirmation unless `--yes`.
+- Billing warning: Vast.ai instances keep billing until destroyed. `run` destroys the instance on normal exit, timeout, Ctrl+C, SIGTERM/SIGHUP, a failed health check, or if the server never becomes healthy; an in-instance watchdog also retries a timed destroy request at timeout + 120 s, and a dead `llama-server` triggers an in-instance destroy. During the session the CLI polls `/health` and destroys the instance if the server stops responding. If the first destroy fails after a failed health check, `run` keeps tracking that instance (never rents another), retries the destroy, and prints the `modserve cancel --provider vast --session <instance-id>` command to run if it still fails.
+- Vast.ai direct ports are plain HTTP, so an endpoint API key is mandatory for the server; `run` generates one when `--api-key`/`MODSERVE_API_KEY` is empty and prints it once, and stores it in the 0600 local session record so `launch --session` works. It is passed as `LLAMA_API_KEY`; `--hf-token` becomes `HF_TOKEN`. HTTPS comes from a `cloudflared` quick tunnel started in the instance (`onstart`, pinned release downloaded from GitHub releases and verified with its SHA256), used as the model URL.
+- Prices come from live offers. Default ceilings are $0.60/h for ≤24 GB VRAM, $1.20/h for ≤48 GB and $3.00/h above that (RunPod uses its own $0.80/$1.50/$4.00 ceilings). Override with `--max-price USD` or `max_price` in the Vast.ai provider config / global config. `--capacity-wait` keeps searching when no offer matches yet.
+- GPU tiers: RTX 4060 Ti, RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100 40GB/80GB, H100 80GB. `refresh_catalog` fills tier prices from the best live offer per tier that passes the same eligibility filters as `run`; tiers with no eligible offers are dropped.
+- `deploy`, `extend`, `--keep-alive` and GPU fallback are not supported: an instance keeps billing until destroyed, and `run` manages it while alive. Disk size is set with `disk_gb` in the Vast.ai provider config (default 50).
+- This provider has not been tested with a real paid instance.
 
 ## Usage
 
@@ -254,13 +301,14 @@ Before allocating anything, `run` checks that the model and drafter files exist 
 | `--no-sift` | | enabled | Disable ContextSift prompt compression |
 | `--yes` | `-y` | `false` | Skip confirmation prompt |
 | `--force` | | `false` | Skip GPU fit check |
-| `--provider` | | saved default | `modal`, `colab`, `kaggle` |
-| `--image` | | config / auto | llama-server Docker image |
+| `--provider` | | saved default | `modal`, `colab`, `kaggle`, `runpod`, `vast` |
+| `--image` | | config / auto | llama-server Docker image (RunPod Pod / Vast.ai instance image) |
+| `--max-price` | | auto | (`run` only, RunPod/Vast.ai) Max hourly GPU price in USD; defaults by GPU VRAM |
 | `--engine`, `--engine-cmd` | | `llamacpp` | Custom engine, see [docs/ENGINES.md](docs/ENGINES.md) |
 | `--extra-args` | | config | Appended to the engine command |
-| `--capacity-wait` | | `3m` | (`run` only, Colab) Keep retrying when no GPU is available |
-| `--fallback-gpu` | | `auto` | (`run` only, Colab) Other GPUs to try, or `none` |
-| `--keep-alive` | | `false` | (`run` only, Modal) Deploy the session: it outlives the CLI and scales to zero when idle |
+| `--capacity-wait` | | `3m` | (`run` only, Colab/Vast.ai/RunPod) Keep retrying/searching when no GPU or offer is available |
+| `--fallback-gpu` | | `auto` | (`run` only, Colab/RunPod) Other GPUs to try, or `none` |
+| `--keep-alive` | | `false` | (`run` only, Modal) Deploy the session: it outlives the CLI and scales to zero when idle (not supported on RunPod/Vast.ai) |
 | `--ignore-sleep` | | `false` | (`run` only) Ignore system sleep/idle |
 
 ## Commands
@@ -268,13 +316,13 @@ Before allocating anything, `run` checks that the model and drafter files exist 
 | Command | Description |
 |---|---|
 | `providers` | Compare supported providers and show current default |
-| `use <provider>` | Save default provider (`modal`, `colab` or `kaggle`) |
+| `use <provider>` | Save default provider (`modal`, `colab`, `kaggle`, `runpod` or `vast`) |
 | `usage` | Show provider quota/compute-unit usage |
 | `auth` | Authenticate with the selected provider |
 | `run` | Start an inference session |
 | `deploy` | Deploy as persistent web endpoint (`modal` only) |
 | `ps` | List active sessions |
-| `cancel` | Cancel a session (also stops its deployed Modal app) |
+| `cancel` | Cancel a session (stops its deployed Modal app or deletes its RunPod Pod / Vast.ai instance) |
 | `open` | Open session URL in browser |
 | `ui` | Interactive TUI |
 | `up [dir]` | Start or reuse a session and open a coding agent (`--agent opencode`) |
