@@ -151,11 +151,14 @@ class LlamaCppEngine(Engine):
         spec_draft_n_max: int = 7,
         extra_args: str = "",
         local_draft: bool = True,
+        binary: str = "",
+        drop_flags: tuple[str, ...] = (),
     ) -> list[str]:
         _is_local = model.startswith(("/", ".", "~"))
         preset = image_preset_for(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
+        binary = binary or (preset.binary if preset else "/app/llama-server")
         cmd = [
-            preset.binary if preset else "/app/llama-server",
+            binary,
             "--host", "0.0.0.0",
             "--port", str(port),
             "--n-gpu-layers", str(ngl),
@@ -187,8 +190,7 @@ class LlamaCppEngine(Engine):
         cmd += ["--spec-type", spec_type]
         if api_key:
             cmd += ["--api-key", api_key]
-        binary = preset.binary if preset else "/app/llama-server"
-        drop = tuple(dict.fromkeys([*(preset.drop_flags if preset else ()), *_probe_unsupported_flags(binary)]))
+        drop = tuple(dict.fromkeys([*(preset.drop_flags if preset else ()), *drop_flags, *_probe_unsupported_flags(binary)]))
         cmd = _drop_flags(cmd, drop)
         return [*cmd, *shlex.split(extra_args)] if extra_args.strip() else cmd
 

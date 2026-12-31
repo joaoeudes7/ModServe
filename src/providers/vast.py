@@ -36,6 +36,7 @@ from . import (
     remote_serve_cmd,
     USER_AGENT,
 )
+from .hooks import hook_env, post_start_shell, pre_start_shell
 
 API_BASE = "https://console.vast.ai"
 API_KEY_URL = "https://cloud.vast.ai/manage-keys/"
@@ -647,7 +648,9 @@ def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_
     script = (
         "set -u; " + logging + destroy +
         f"( sleep {watchdog_secs}; D ) >/dev/null 2>&1 & "
+        + pre_start_shell(port, "D; exit 1") +
         f"nohup {serve} >\"$S\" 2>&1 & SP=$!; "
+        + post_start_shell(port) +
         '( while kill -0 "$SP" 2>/dev/null; do sleep 5; done; E; D ) >/dev/null 2>&1 & '
         'ARCH=$(uname -m); if [ "$ARCH" = "aarch64" ]; then CF=cloudflared-linux-arm64; '
         f"SHA={arm_sha}; else CF=cloudflared-linux-amd64; SHA={amd_sha}; fi; "
@@ -689,6 +692,7 @@ def build_instance_request(
     hf_token = str(getattr(config, "hf_token", "") or "").strip()
     if hf_token:
         env_vars["HF_TOKEN"] = hf_token
+    env_vars.update(hook_env(config, "vast"))
     return {
         "image": image,
         "disk": int(disk_gb),

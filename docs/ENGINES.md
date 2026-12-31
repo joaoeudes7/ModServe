@@ -100,3 +100,43 @@ the session record second, so deployed apps keep working without environment var
 Add cases to `tests/test_engines.py`: `serve_cmd` output, `health_path`, capability
 flags, `parse_metrics`, and `get_engine("myengine")`. `image()` can be tested by
 monkeypatching `src.engines.modal.Image.from_registry` as the existing tests do.
+
+## Commands per image and per provider
+
+Per image, in `config.json` under `images`, keyed by the exact image reference:
+
+```json
+{"images": {"ghcr.io/ggml-org/llama.cpp:server-cuda": {
+  "pre_start": ["nvidia-smi"],
+  "extra_args": "--parallel 2",
+  "drop_flags": ["--kv-unified"],
+  "binary": "/app/llama-server"
+}}}
+```
+
+For a server other than llama.cpp, give the image its whole command; it then runs as the `custom` engine
+(`--engine`/`--engine-cmd` still win). Remote providers require `{api_key}` in it:
+
+```json
+{"images": {"vllm/vllm-openai:latest": {
+  "cmd": "vllm serve {model} --port {port} --max-model-len {ctx_size} --api-key {api_key}",
+  "health_path": "/health"
+}}}
+```
+
+Per provider, in `providers/<name>.json` (next to `config.json`), on the remote machine:
+
+```json
+{"pre_start": ["nvidia-smi"],
+ "post_start": ["curl -s http://127.0.0.1:$MODSERVE_PORT/v1/models"]}
+```
+
+The flow is the same on Modal, Colab, Kaggle, RunPod and Vast.ai:
+
+1. `pre_start` (provider, then image) runs before the server; a failure aborts the start.
+2. The server starts and becomes healthy.
+3. `post_start` runs in the background; a failure only warns.
+
+Both get `MODSERVE_PROVIDER`, `MODSERVE_MODEL`, `MODSERVE_PORT` and `MODSERVE_API_KEY`, and run with `sh -e`.
+Colab and Kaggle use no Docker image, so image settings do not apply there. On RunPod and Vast.ai `post_start`
+needs `curl` in the image.

@@ -273,6 +273,9 @@ class ColabProvider:
             "spec_type": config.spec_type,
             "spec_draft_n_max": config.spec_draft_n_max,
             "extra_args": config.extra_args,
+            "pre_start": getattr(config, "pre_start", ""),
+            "post_start": getattr(config, "post_start", ""),
+            "provider": "colab",
             "timeout": config.timeout_secs,
             "fork": fork_for_model(config.model_id),
             "bin_repo": os.environ.get("MODSERVE_BIN_REPO") or str(load_config().get("bin_repo") or ""),
@@ -397,6 +400,7 @@ class ColabProvider:
 
         self._stop_all_sessions()
         record = {
+            "provider": "colab", "model_id": config.model_id, "gpu": config.gpu_tier, "timeout": config.timeout_secs,
             "ctx_size": config.ctx_size, "api_key": config.api_key, "pid": os.getpid(), "url": "", "suffix": "",
         }
         # Registered before `colab new`, so a parallel launch never takes this session for an orphan.
