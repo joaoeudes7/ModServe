@@ -3,6 +3,9 @@
 Plain Python source (no str.format escaping): each template inserts it where its `binary cache` snippet goes.
 Needs the template's own imports plus `start_server` / `server_started` from `binary_cache.BINARY_CACHE_SNIPPET`.
 """
+import inspect
+
+from .hooks import hook_values, run_hook
 
 REMOTE_COMMON_SNIPPET = r'''
 import re
@@ -329,6 +332,10 @@ def _redact_cmd(cmd):
     return safe
 
 
+def _hook_values(model, cfg, api_key):
+    return hook_values(cfg.get("provider", ""), cfg.get("model", "") or model, cfg["port"], api_key)
+
+
 def serve(tag, binary, model, cfg, api_key=""):
     """Start llama-server, wait for health, open the tunnel, then keep it up until the timeout."""
     _cleanup_stale_servers()
@@ -337,6 +344,8 @@ def serve(tag, binary, model, cfg, api_key=""):
         print(f"[{tag}] Port {cfg['port']} is already in use on this VM; using port {port}", flush=True)
         cfg = {**cfg, "port": port}
     cmd = _build_llama_cmd(binary, model, cfg, api_key)
+    if cfg.get("pre_start") and not run_hook("pre_start", cfg["pre_start"], _hook_values(model, cfg, api_key)):
+        sys.exit(1)
     safe = _redact_cmd(cmd)
     print(f"[{tag}] Starting: {safe}", flush=True)
     server = start_server(cmd)
@@ -345,6 +354,9 @@ def serve(tag, binary, model, cfg, api_key=""):
         if _wait_health(cfg["port"], server=server, tag=tag):
             server_started(server, False)
             print(f"[{tag}] llama-server ready on port {cfg['port']}", flush=True)
+            if cfg.get("post_start"):  # user hook; a failure only shows in the log
+                args = ("post_start", cfg["post_start"], _hook_values(model, cfg, api_key))
+                threading.Thread(target=run_hook, args=args, daemon=True).start()
         elif server.poll() is not None:
             print(f"[{tag}] llama-server exited early with code {server.returncode}", flush=True)
             server_started(server, True)
@@ -371,3 +383,6 @@ def serve(tag, binary, model, cfg, api_key=""):
         _terminate_proc(tunnel)
         _terminate_proc(server)
 '''
+
+# Shared with the Modal container: inject the source instead of keeping a copy.
+REMOTE_COMMON_SNIPPET += "".join("\n\n" + inspect.getsource(f) for f in (hook_values, run_hook))

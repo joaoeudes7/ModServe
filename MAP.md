@@ -28,6 +28,7 @@ Shared rules belong in the core; the TUI reuses them (see AGENTS.md).
 | Code injected into Colab/Kaggle VMs | `src/providers/remote_common.py` (tunnel, server), `binary_cache.py` (llama-server build/reuse) |
 | Modal container, proxy, KV slot persistence | `src/app.py` (`KVSlotStore`) |
 | Engine command lines (llama.cpp, custom) | `src/engines.py` |
+| User commands per image and per provider (`pre_start`, `cmd`, `post_start`) | `src/providers/hooks.py` |
 | VRAM and KV cache estimates | `src/sizing.py` |
 | GGUF repo files, shards, DFlash drafters | `src/gguf_files.py` |
 | GGUF header (model dimensions) | `src/gguf_meta.py` |

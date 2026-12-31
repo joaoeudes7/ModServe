@@ -469,6 +469,8 @@ def remote_serve_cmd(config: Any, *, provider_display: str, default_port: int) -
         dflash_model=text("dflash_model"),
         spec_type=text("spec_type", "ngram-mod"),
         spec_draft_n_max=number("spec_draft_n_max", 7),
+        binary=text("binary"),
+        drop_flags=tuple(getattr(config, "drop_flags", ()) or ()),
         extra_args=extra_args,
     )
 

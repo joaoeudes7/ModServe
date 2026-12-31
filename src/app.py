@@ -16,6 +16,8 @@ try:
 except ImportError:
     from src.engines import ENGINES, get_engine  # type: ignore[import-not-found]  # noqa: F401  (ENGINES re-exported for tests)
 
+from src.providers.hooks import hook_values, run_hook
+
 # MODERVE_SUFFIX is a legacy typo, still read so existing deploys keep working.
 _SUFFIX = os.environ.get("MODSERVE_SUFFIX") or os.environ.get("MODERVE_SUFFIX", "")
 app = modal.App(f"llm-{_SUFFIX}" if _SUFFIX else "llm")
@@ -115,8 +117,16 @@ def _config() -> dict[str, Any]:
         "dflash": os.environ.get(_DEV_DFLASH, sc.get("dflash_model", "")),
         "spec_type": os.environ.get(_DEV_SPEC_TYPE, sc.get("spec_type", "ngram-mod")),
         "extra_args": os.environ.get(_DEV_EXTRA_ARGS, sc.get("extra_args", "")),
+        "pre_start": sc.get("pre_start", ""),  # user hooks: resolved on the client, stored with the session
+        "post_start": sc.get("post_start", ""),
+        "binary": sc.get("binary", ""),
+        "drop_flags": tuple(sc.get("drop_flags", ())),
         "spec_draft_n_max": int(os.environ.get(_DEV_SPEC_DRAFT_N_MAX, sc.get("spec_draft_n_max", 7))),
     }
+
+
+def _modal_hook_values(c: dict[str, Any]) -> dict[str, str]:
+    return hook_values("modal", c["model"], _INTERNAL_PORT, c["key"])
 
 
 def _kill_children() -> None:
@@ -190,7 +200,7 @@ def _serve() -> "KVSlotStore | None":
         slot_store = KVSlotStore(_KV_SLOT_PATH, c["model"], key, ttl_seconds=_KV_SLOT_TTL_SECONDS, volume=kv_vol)
         slot_store.cleanup_stale()  # prune stale slots for this model on container start
 
-    cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"], extra_args=c["extra_args"])
+    cmd = rt_engine.serve_cmd(model, c["key"], port=_INTERNAL_PORT, ctx_size=c["ctx"], ctk=c["ctk"], ctv=c["ctv"], batch_size=c["batch"], ubatch_size=c["ubatch"], ngl=c["ngl"], slot_save_path=_KV_SLOT_PATH if slot_store else "", dflash_model=c["dflash"], spec_type=c["spec_type"], spec_draft_n_max=c["spec_draft_n_max"], extra_args=c["extra_args"], binary=c.get("binary", ""), drop_flags=c.get("drop_flags", ()))
     redact_key = c["key"] if len(c["key"]) >= 8 else ""
     safe = [arg.replace(redact_key, "<redacted>") if redact_key else arg for arg in cmd]
     if "--api-key" in safe:
@@ -237,6 +247,9 @@ def _serve() -> "KVSlotStore | None":
     threading.Thread(target=_check_expiry, daemon=True).start()
 
     global _SERVER_PROC
+    if c.get("pre_start"):  # raises on failure: never start a server on a half-prepared container
+        if not run_hook("pre_start", c["pre_start"], _modal_hook_values(c)):
+            raise RuntimeError("pre_start failed")
     _SERVER_PROC = subprocess.Popen(cmd)
     return slot_store
 
@@ -567,6 +580,7 @@ class _S:
                 self._server_ready = True
                 print(f"{self._engine_obj.name} server ready ([timing] boot +{time.time() - _BOOT:.0f}s)", flush=True)
                 self._restore_slot_once()
+                self._run_post_start()
                 self._watch_server()
                 return
             except (URLError, OSError):
@@ -575,6 +589,13 @@ class _S:
                     print(f"[timing] waiting for engine server… {time.time() - started:.0f}s (downloading/loading model)", flush=True)
                 time.sleep(_SERVER_READY_INTERVAL)
         print("Warning: engine server did not respond within the startup limit", flush=True)
+
+    def _run_post_start(self) -> None:
+        c = _config()
+        script = c.get("post_start")
+        if not script:
+            return
+        threading.Thread(target=run_hook, args=("post_start", script, _modal_hook_values(c)), daemon=True).start()
 
     def _restore_slot_once(self) -> None:
         """Load the session's KV slot into this container once, at boot.

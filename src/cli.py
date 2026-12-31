@@ -151,12 +151,18 @@ class SessionConfig:
     gpu_filter: str = ""  # canonical --gpu filter when the user asked for one
     max_price: str = ""  # --max-price override for marketplace providers
     yes: bool = False  # --yes: skip the provider's own offer confirmation
+    pre_start: str = ""  # user hooks (src/providers/hooks.py), resolved here: the remote has no config
+    post_start: str = ""
+    binary: str = ""
+    drop_flags: tuple[str, ...] = ()
 
     @property
     def ngl(self) -> int:
         return 0 if self.gpu_tier == "CPU" else 999
 
     def to_session_payload(self) -> dict[str, Any]:
+        hooks = {"pre_start": self.pre_start, "post_start": self.post_start,
+                 "binary": self.binary, "drop_flags": list(self.drop_flags)}
         payload = {
             "model_id": self.model_id,
             "hf_token": self.hf_token,
@@ -176,6 +182,7 @@ class SessionConfig:
             "spec_type": self.spec_type,
             "spec_draft_n_max": self.spec_draft_n_max,
             "ngl": self.ngl,
+            **{key: value for key, value in hooks.items() if value},  # only what the user configured
             "max_containers": self.max_containers,
             "sift": self.sift,
             "cancelled": False,
@@ -604,6 +611,10 @@ def session_config_from_record(sid: str, record: dict[str, Any]) -> SessionConfi
         sift=record.get("sift", record.get("headroom", True)),
         extra_args=record.get("extra_args", ""),
         image=record.get("image", ""),
+        pre_start=record.get("pre_start", ""),
+        post_start=record.get("post_start", ""),
+        binary=record.get("binary", ""),
+        drop_flags=tuple(record.get("drop_flags", ())),
     )
 
 
@@ -785,6 +796,15 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
             if requested != "auto":
                 print(f"  KV cache {requested} isn't supported by this image; using {supported}.")
             setattr(args, attr, supported)
+    from src.providers import resolve_provider_name
+    from src.providers.hooks import session_hooks
+
+    try:
+        provider_name = resolve_provider_name(getattr(args, "provider", None))
+    except ValueError:  # none selected (library callers): only image hooks can apply
+        provider_name = ""
+    hooks, post_start = session_hooks(provider_name, image)
+    extra_args = " ".join(p for p in (hooks.extra_args, getattr(args, "extra_args", "") or "") if p)
     return SessionConfig(
         sid=resolve_session_id(args.session),
         model_id=selection.model_name,
@@ -797,7 +817,11 @@ def build_session_config(args: argparse.Namespace, selection: ModelSelection, ti
         gguf_filename=selection.gguf_filename,
         port=port,
         ctx_size=args.ctx_size,
-        extra_args=getattr(args, "extra_args", "") or "",
+        extra_args=extra_args,
+        pre_start=hooks.pre_start,
+        post_start=post_start,
+        binary=hooks.binary,
+        drop_flags=hooks.drop_flags,
         ctk=args.cache_type_k,
         ctv=args.cache_type_v,
         batch_size=getattr(args, "batch_size", DEFAULT_BATCH_SIZE),
@@ -2218,7 +2242,22 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
     if (cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE
             or image != resolve_docker_image(model_name, "", gguf_filename, engine, device)):
         os.environ["MODSERVE_IMAGE"] = image
+    _apply_image_command(image)
     return image
+
+
+def _apply_image_command(image: str) -> None:
+    """An image with its own `cmd` (config `images`) runs as the custom engine; --engine/--engine-cmd win."""
+    from src.providers.hooks import image_hooks
+
+    hooks = image_hooks(image)
+    if not hooks.cmd or os.environ.get("MODSERVE_ENGINE") or os.environ.get("MODSERVE_ENGINE_CMD"):
+        return
+    os.environ["MODSERVE_ENGINE"] = "custom"
+    os.environ["MODSERVE_ENGINE_CMD"] = hooks.cmd
+    os.environ["MODSERVE_IMAGE"] = image
+    if hooks.health_path:
+        os.environ["MODSERVE_ENGINE_HEALTH"] = hooks.health_path
 
 
 _ENGINE_HELP = "Inference engine: llamacpp (default) or custom (any OpenAI-compatible image; needs --image and --engine-cmd)"

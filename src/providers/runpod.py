@@ -35,6 +35,7 @@ from . import (
     remote_serve_cmd,
     USER_AGENT,
 )
+from .hooks import hook_env, post_start_shell, pre_start_shell
 
 API_BASE = "https://api.runpod.io/v2"
 DEFAULT_DISK_GB = 50
@@ -339,7 +340,7 @@ def proxy_url(pod_id: str, port: int) -> str:
     return f"https://{pod_id}-{port}.proxy.runpod.net"
 
 
-def watchdog_script(timeout_secs: int) -> str:
+def watchdog_script(timeout_secs: int, port: int = DEFAULT_PROXY_PORT) -> str:
     """In-Pod watchdog: deletes the Pod after --timeout.
 
     The PID 1 shell runs the server as a child, so the watchdog can kill the
@@ -351,8 +352,10 @@ def watchdog_script(timeout_secs: int) -> str:
     """
     seconds = max(1, int(timeout_secs))
     return (
+        pre_start_shell(port, "exit 1") + "\n"
         '"$@" &\n'
         'server_pid=$!\n'
+        + post_start_shell(port) + "\n"
         '(\n'
         f'  sleep {seconds}\n'
         '  if command -v runpodctl >/dev/null 2>&1 && [ -n "$RUNPOD_POD_ID" ]; then\n'
@@ -431,10 +434,11 @@ def build_pod_request(
     # so they are not practical for a per-run key; send HF_TOKEN only when the Hub repo is gated/private.
     if hf_token and _hf_token_needed(config):
         env["HF_TOKEN"] = hf_token
+    env.update(hook_env(config, "runpod"))
     return {
         "name": pod_name,
         "image": image,
-        "entrypoint": ["/bin/sh", "-c", watchdog_script(timeout_secs), "sh"],
+        "entrypoint": ["/bin/sh", "-c", watchdog_script(timeout_secs, port), "sh"],
         "cmd": serve_cmd,
         "ports": [f"{port}/http"],
         "disk": int(disk_gb),
