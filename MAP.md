@@ -48,5 +48,7 @@ Shared rules belong in the core; the TUI reuses them (see AGENTS.md).
 ## Other
 
 - `tests/`: one `test_<module>.py` per area; `test_end_to_end.py` is billable and excluded by default (`-m 'not e2e'`).
-- `scripts/`: local llama-server build, runtime/Dory images, `measure_vram.py` (billed only with `--run`).
+- `src/tui/splash.py`: opening animation (braille physics), shown by `modserve ui`.
+- `scripts/`: local llama-server build, runtime/Dory images, `measure_vram.py` (billed only with `--run`), `build-logo.py` (writes `assets/`).
+- `assets/`: logo (`logo.svg`, 512 px PNG) and the small-size `favicon.svg`.
 - `docs/ENGINES.md` (engines and images), `docs/MACHINES.md` (machines, fit, value).

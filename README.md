@@ -1,4 +1,4 @@
-# ModServe
+# <img src="assets/logo.svg" alt="" width="40" align="top"> ModServe
 
 Run or deploy any Hugging Face GGUF model as a private OpenAI-compatible API across multiple compute providers.
 

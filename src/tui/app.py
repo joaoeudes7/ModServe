@@ -29,6 +29,8 @@ from textual.widgets import Checkbox, Footer, Input, Log, OptionList, Select, Se
 from textual.widgets.option_list import Option
 from textual.widgets.selection_list import Selection
 
+from .splash import SplashScreen
+
 from src.cli import LOW_TIME_WARN_SECONDS, extend_session_safe, parse_duration, play_alert, session_deadline
 from src.providers import (
     AUTO_DOCKER_IMAGE,
@@ -150,15 +152,17 @@ _URL_RE = re.compile(
 _CUSTOM_IMAGE = "__custom__"
 
 
+_MARK = "◆"  # the logo's diamond: the model
+_MARK_FRAMES = ("◇", "◈", "◆", "◈")  # the model filling up; all one cell wide
+
+
 def _bar(crumb: str) -> Static:
     """Single breadcrumb bar shared by every screen (replaces Header + title rows)."""
-    return Static(f"[bold #3fa36a]◆ modserve[/]  [dim]›[/]  {crumb}", classes="topbar")
+    return Static(f"[bold #3fa36a]{_MARK} modserve[/]  [dim]›[/]  {crumb}", classes="topbar")
 
 
-_SPINNER = "·✢✳✶✻✽✻✶✳✢"  # a star that grows and shrinks
 _VERBS = ("Provisioning", "Brewing", "Forging", "Conjuring", "Crunching", "Warming up")
 _VERB_TICKS = 40  # ticks of 0.1s before the next verb
-_BRAND = "◆ modserve"
 
 
 def _shimmer(text: str, frame: int, base: str = "#3fa36a", hi: str = "#d6ffe6") -> str:
@@ -174,11 +178,11 @@ def _shimmer(text: str, frame: int, base: str = "#3fa36a", hi: str = "#d6ffe6") 
 
 
 def _spin_glyph(frame: int) -> str:
-    return f"[#3fa36a]{_SPINNER[frame % len(_SPINNER)]}[/]"
+    return f"[#3fa36a]{_MARK_FRAMES[frame // 3 % len(_MARK_FRAMES)]}[/]"
 
 
 def _loading(verb: str, frame: int, detail: str = "") -> str:
-    """One loading line: the star, a shimmering verb and an optional plain detail."""
+    """One loading line: the animated mark, a shimmering verb and an optional plain detail."""
     return f"{_spin_glyph(frame)} {_shimmer(verb, frame)}" + (f" {detail}" if detail else "")
 
 
@@ -2709,8 +2713,10 @@ class ModserveApp(App[None]):
         Binding("question_mark", "open_help", "Help"),
     ]
 
-    def __init__(self) -> None:
+    def __init__(self, splash: bool = False) -> None:
         super().__init__()
+        self._splash = splash
+        self._connect_pending = False
         self.active_provider = get_active_provider_name()
         self._trending: list[dict[str, Any]] = []
         self._engine = get_active_engine()
@@ -2811,14 +2817,21 @@ class ModserveApp(App[None]):
     def on_mount(self) -> None:
         self._exit_on_signals()
         self._render_view()
-        self.set_interval(0.12, self._fx_tick)
         self.query_one("#model-list", OptionList).focus()
+        if self._splash:  # on top while everything below loads
+            self.push_screen(SplashScreen(), lambda _: self._after_splash())
+        self.set_interval(0.12, self._fx_tick)
         self.action_load_trending(silent=True)
         self.refresh_balances(prompt_connect=True)
         self._enrich_favorites()
         self.run_worker(self._load_arch_sets, thread=True, exclusive=True, group="arch-sets")
         self.run_worker(self._load_cached_models, thread=True, exclusive=True, group="modal-cache")
         self.run_worker(self._check_cli_updates, thread=True, exclusive=True, group="cli-updates")
+
+    def _after_splash(self) -> None:
+        self._render_view()
+        if self._connect_pending:
+            self.action_connect_missing()
 
     def _check_cli_updates(self) -> None:
         self._ui(self._apply_cli_updates, check_cli_updates())
@@ -3211,9 +3224,9 @@ class ModserveApp(App[None]):
                 option_list.replace_option_prompt_at_index(i, template.replace(_STAR_TOKEN, star))
 
     def _paint_fx(self) -> None:
-        """Animated bits: brand shimmer while busy, breathing status dot, spinner while fetching."""
+        """Animated bits: brand mark and shimmer while busy, breathing status dot, spinner while fetching."""
         busy = self._loading_trending or self._fx_running > 0
-        brand = _shimmer(_BRAND, self._fx) if busy else f"[bold #3fa36a]{_BRAND}[/]"
+        brand = f"{_spin_glyph(self._fx)} {_shimmer('modserve', self._fx)}" if busy else f"[bold #3fa36a]{_MARK} modserve[/]"
         if self._fx_ready:
             dot = "[#3fa36a]●[/]" if (self._fx // 6) % 2 == 0 else "[#2a6e48]●[/]"  # slow breathing
         else:
@@ -3920,5 +3933,7 @@ class ModserveApp(App[None]):
             self.notify(f"Loaded {len(presets)} model(s) (<={int(max_b)}B).")
 
     def action_connect_missing(self) -> None:
-        if len(self.screen_stack) == 1:
+        if isinstance(self.screen, SplashScreen):
+            self._connect_pending = True  # ask once the splash is gone
+        elif len(self.screen_stack) == 1:
             self.push_screen(ConnectScreen())

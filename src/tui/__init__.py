@@ -14,7 +14,7 @@ def launch_tui() -> int:
 
     from .app import ModserveApp
 
-    ModserveApp().run()
+    ModserveApp(splash=True).run()
     return 0
 
 
