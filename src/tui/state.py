@@ -450,7 +450,7 @@ def parse_context_arg(text: str) -> int | None | str:
     if raw in ("default", "reset", "auto", "off", ""):
         return "reset" if raw else None
     try:
-        if raw.endswith("m"):
+        if raw.endswith("m"):  # fractions ("1.5m") are a TUI nicety on top of the core `parse_ctx_size` scale
             tokens = int(float(raw[:-1]) * 1024 * 1024)
         elif raw.endswith("k"):
             tokens = int(float(raw[:-1]) * 1024)

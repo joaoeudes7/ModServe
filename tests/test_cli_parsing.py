@@ -437,7 +437,7 @@ def test_cmd_up_reuse_keeps_explicit_modserve_base_url(monkeypatch, tmp_path, ca
 
 def test_env_ctx_size_accepts_k_suffix_and_exits_friendly(monkeypatch):
     monkeypatch.setenv("MODSERVE_CTX_SIZE", "32k")
-    assert cli._env_ctx_size() == 32000
+    assert cli._env_ctx_size() == 32768
 
     monkeypatch.setenv("MODSERVE_CTX_SIZE", "65536")
     assert cli._env_ctx_size() == 65536

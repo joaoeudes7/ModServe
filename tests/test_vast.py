@@ -37,7 +37,7 @@ def _offer(**overrides):
         "id": 1001, "machine_id": 55,
         "gpu_name": "RTX 4090", "gpu_ram": 24576,  # REST API gpu_ram is MB
         "num_gpus": 1, "rentable": True, "verified": True, "verification": "verified",
-        "reliability": 0.99, "cuda_max_good": 12.4, "disk_space": 200.0,
+        "reliability": 0.99, "cuda_max_good": 12.8, "disk_space": 200.0,
         "direct_port_count": 4, "dph_total": 0.40,
         "inet_down": 1000.0, "inet_down_cost": 0.01, "geolocation": "US",
         "search": {"gpuCostPerHour": 0.35, "diskHour": 0.05, "totalHour": 0.40},
@@ -82,7 +82,7 @@ def test_api_paths_use_documented_trailing_slashes(monkeypatch):
         ("GET", "/api/v0/instances/9/"): lambda req: _Response({"instances": {"id": 9}}),
         ("GET", "/api/v1/instances/"): lambda req: _Response({"instances": [], "next_token": None}),
         ("DELETE", "/api/v0/instances/9/"): lambda req: _Response({"success": True}),
-        ("GET", "/api/v0/users/current"): lambda req: _Response({"balance": 1.0}),
+        ("GET", "/api/v0/users/current/"): lambda req: _Response({"balance": 1.0}),
     })
     monkeypatch.setattr(vast, "_open_api", transport)
     vast.search_offers(key, {"limit": 1})
@@ -100,7 +100,7 @@ def test_api_paths_use_documented_trailing_slashes(monkeypatch):
         ("GET", "/api/v0/instances/9/"),
         ("GET", "/api/v1/instances/"),
         ("DELETE", "/api/v0/instances/9/"),
-        ("GET", "/api/v0/users/current"),
+        ("GET", "/api/v0/users/current/"),
     ]
 
 
@@ -547,7 +547,7 @@ def test_ps_cancel_open_usage_and_unsupported_commands(monkeypatch, tmp_path, ca
             }],
             "next_token": None,
         }),
-        ("GET", "/api/v0/users/current"): lambda req: _Response({"id": 1, "email": "x@y", "balance": 42.18}),
+        ("GET", "/api/v0/users/current/"): lambda req: _Response({"id": 1, "email": "x@y", "balance": 42.18}),
         ("DELETE", "/api/v0/instances/311/"): lambda req: _Response({"success": True}),
     })
     monkeypatch.setattr(vast, "_open_api", transport)
@@ -1223,7 +1223,7 @@ def test_estimate_cost_honours_requested_disk_gb(monkeypatch, tmp_path):
         search={"gpuCostPerHour": 0.40, "diskHour": 0.04, "totalHour": 0.44},
     )
     from_rate = estimate_offer_cost(priced_with_rate, timeout_secs=3600, disk_gb=73, model_size_gb=0.0)
-    expected_storage = 0.15 * 73 / 730
+    expected_storage = 0.15 * 73 / 720
     assert from_rate.storage_per_hour == pytest.approx(expected_storage)
     assert from_rate.hourly_total == pytest.approx(0.44 - 0.04 + expected_storage)
 
@@ -1303,3 +1303,51 @@ exit 1
     for secret in ("endpoint-secret", "hf-secret-token", "container-secret", "zq9"):
         assert secret not in combined
     assert "MODSERVE_TUNNEL=https://fast-blue-cat.trycloudflare.com" in result.stdout
+
+
+def test_live_api_shapes(monkeypatch):
+    """Quirks seen on the real API: 16380 MB "16 GB" cards, modded 48 GB 4090s, null instances, credit-only funds."""
+    req = OfferRequirements(required_vram_gb=0.0, model_size_gb=None)
+    assert select_offers([_offer(gpu_name="RTX 4060 Ti", gpu_ram=16380)], req)
+    assert vast.offer_gpu_tier(_offer(gpu_name="RTX 4090", gpu_ram=49140)) == ""
+    assert vast._spendable({"balance": 0, "credit": 7.26}) == pytest.approx(7.26)
+    monkeypatch.setattr(vast, "_request", lambda *a, **k: {"instances": None})
+    with pytest.raises(vast.VastError) as gone:
+        vast.show_instance("k", 1)
+    assert gone.value.status == 404
+
+
+def test_request_logs_waits_for_the_uploaded_file(monkeypatch):
+    """Vast uploads the log a few seconds after the request: an early 404 is not an empty log."""
+    reads = []
+
+    def read(req):
+        reads.append(1)
+        if len(reads) < 3:
+            raise _http_error(req, 404, "not_found", "not uploaded yet")
+        return _TextResponse("MODSERVE_LOG")
+
+    monkeypatch.setattr(vast, "_open_api", _Transport({
+        ("PUT", "/api/v0/instances/request_logs/9/"): lambda req: _Response({"result_url": "https://logs.example/9.log"}),
+        ("GET", "https://logs.example/9.log"): read,
+    }))
+    monkeypatch.setattr(vast.time, "sleep", lambda _s: None)
+    assert vast.request_logs("k", 9) == "MODSERVE_LOG"
+    assert len(reads) == 3
+
+
+def test_empty_tunnel_marker_fails_fast(monkeypatch, capsys):
+    """Cloudflare rate-limited the quick tunnel: stop paying for the instance instead of waiting for the timeout."""
+    monkeypatch.setattr(vast, "request_logs", lambda _k, _i: "boot\nMODSERVE_TUNNEL=\n")
+    monkeypatch.setattr(vast, "show_instance", lambda _k, _i: {"actual_status": "running"})
+    ok, url, status = vast._wait_for_ready("k", 1, vast.time.time() + 60, "/health", "key")
+    assert (ok, url, status) == (False, "", "no tunnel")
+    assert "starting the server" not in capsys.readouterr().out  # no stage is announced for a dead tunnel
+
+
+def test_print_log_tail_hides_keys_and_noise(monkeypatch, capsys):
+    monkeypatch.setattr(vast, "request_logs", lambda *_a, **_k: "Get:1 apt\nerror: boom acct-key ep-key\n")
+    vast._print_log_tail("acct-key", 1, "ep-key")
+    out = capsys.readouterr().out
+    assert "error: boom *** ***" in out
+    assert "Get:1" not in out

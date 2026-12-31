@@ -168,3 +168,15 @@ def test_concurrent_repo_file_loads_share_one_request():
         assert len(results) == 2 and all(r is not None for r in results)
     finally:
         state._REPO_FILES.pop(repo, None)
+
+
+def test_resolve_quant_file_finds_the_file_behind_a_tag(monkeypatch):
+    from types import SimpleNamespace
+
+    from src import gguf_files
+
+    siblings = [SimpleNamespace(rfilename=f"m-{q}.gguf", size=2_000_000_000) for q in ("Q4_K_M", "Q8_0")]
+    api = SimpleNamespace(model_info=lambda *_a, **_k: SimpleNamespace(siblings=siblings))
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda **_k: api)
+    assert gguf_files.resolve_quant_file("a/b", "q4_k_m") == "m-Q4_K_M.gguf"
+    assert gguf_files.resolve_quant_file("a/b", "Q2") == ""
