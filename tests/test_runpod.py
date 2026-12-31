@@ -343,7 +343,7 @@ def test_pod_request_security_and_fields(monkeypatch, tmp_path):
     assert payload["name"] == "modserve-s1-RTX-4090-abc123"
     assert payload["image"] == "ghcr.io/ggml-org/llama.cpp:server-cuda"
     assert payload["ports"] == ["8080/http"] and payload["disk"] == 60
-    assert payload["gpu"] == {"id": "NVIDIA GeForce RTX 4090", "count": 1, "minCudaVersion": "12.1"}
+    assert payload["gpu"] == {"id": "NVIDIA GeForce RTX 4090", "count": 1, "minCudaVersion": "12.8"}
     assert payload["env"]["LLAMA_API_KEY"] == "endpoint-secret"
     assert payload["env"]["HF_TOKEN"] == "hf-secret"
     assert payload["restarts"] == {"policy": "NEVER", "terminateOnExit": True}
@@ -672,7 +672,7 @@ def test_run_creates_pod_persists_id_and_deletes_on_success(monkeypatch, capsys)
     assert code == 0
     assert created and created[0]["env"]["LLAMA_API_KEY"] == "endpoint-secret"
     assert created[0]["gpu"]["id"] == "NVIDIA GeForce RTX 4090"
-    assert created[0]["gpu"]["minCudaVersion"] == "12.1"
+    assert created[0]["gpu"]["minCudaVersion"] == "12.8"
     assert saved and saved[0][1]["pod_id"] == "pod-1"
     assert saved[0][1]["hourly_cost"] == pytest.approx(0.61)  # actual Pod rate, not catalog 0.44
     assert deleted == ["pod-1"]

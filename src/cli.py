@@ -26,7 +26,7 @@ DEFAULT_GPU = "T4"
 DEFAULT_TIMEOUT = "4h"
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_CTX_SIZE = 220000
-from src.providers import load_default_provider  # noqa: E402
+from src.providers import LLM_GPU_TIERS, USER_AGENT, load_default_provider  # noqa: E402
 from src.providers import parse_ctx_size  # noqa: E402  (re-exported for callers/tests)
 
 DEFAULT_TIMEOUT_SECS = 14400
@@ -36,6 +36,8 @@ DEFAULT_CACHE_TYPE_V = "q8_0"
 DEFAULT_BATCH_SIZE = 8192
 DEFAULT_UBATCH_SIZE = 2048
 from src.sizing import (  # noqa: E402,F401  (re-exported for callers/tests)
+    FIT_COMFORT,
+    vram_load,
     GGUF_RUNTIME_OVERHEAD_GB,
     GGUF_VRAM_GB_PER_BILLION_PARAMS,
     KV_CACHE_FACTOR,
@@ -386,6 +388,10 @@ def estimate_model_params(model_id: str, hf_token: str = "", gguf_filename: str 
         from src.gguf_files import gguf_total_size
         from src.gguf_meta import fetch_gguf_dims
 
+        if not gguf_filename.lower().endswith(".gguf"):  # a `repo:Q4_K_M` quant tag: size the file it points to
+            from src.gguf_files import resolve_quant_file
+
+            gguf_filename = resolve_quant_file(model_id, gguf_filename, hf_token) or gguf_filename
         file_size = gguf_total_size(model_id, gguf_filename, hf_token) or get_gguf_file_size(model_id, gguf_filename, hf_token)
         if file_size:
             _set("file_size_gb", round(file_size / 1e9, 2))  # GB, like the TUI (all shards of a split file summed)
@@ -612,28 +618,7 @@ def get_deploy_config(suffix: str, sid: str = DEFAULT_SESSION_ID) -> SessionConf
         return None
     config = session_config_from_record(sid, record)
     if suffix:
-        config = SessionConfig(
-            sid=config.sid,
-            model_id=config.model_id,
-            hf_token=config.hf_token,
-            api_key=config.api_key,
-            timeout_secs=config.timeout_secs,
-            gpu_tier=config.gpu_tier,
-            suffix=suffix,
-            gguf_model=config.gguf_model,
-            gguf_filename=config.gguf_filename,
-            port=config.port,
-            ctx_size=config.ctx_size,
-            ctk=config.ctk,
-            ctv=config.ctv,
-            batch_size=config.batch_size,
-            ubatch_size=config.ubatch_size,
-            dflash_model=config.dflash_model,
-            spec_type=config.spec_type,
-            spec_draft_n_max=config.spec_draft_n_max,
-            sift=config.sift,
-            extra_args=config.extra_args,
-        )
+        config = dataclasses.replace(config, suffix=suffix)
     return config
 
 
@@ -742,10 +727,17 @@ def resolve_gpu_tier(requested_gpu: str, params_b: float | None, force: bool, fi
     if not requested_gpu:
         ordered = sorted(gpu_tiers_auto(tiers), key=lambda nt: (tier_cost(nt[1]), nt[1]["rank"])) if cheapest else gpu_tiers_auto(tiers)
         if file_size_gb is not None:
-            for name, _info in ordered:
+            tight: tuple[str, str] | None = None
+            for name, info in ordered:
                 cache, cache_vram = _fit_with_cache(params_b, name, file_size_gb, ctx_size, tiers, image, dims, cache_request)
-                if cache_vram is not None:
+                if cache_vram is None:
+                    continue
+                # Same rule as the TUI's effective_machine: headroom first, a tight fit only when nothing else fits.
+                if vram_load(cache_vram, info["vram"]) <= FIT_COMFORT:
                     return name, cache
+                tight = tight or (name, cache)
+            if tight:
+                return tight
         # Nothing fit the auto ladder: recommend with the cache type this image/request really uses, not a stale default.
         fallback_cache, _ = _fit_with_cache(params_b, "", file_size_gb, ctx_size, tiers, image, dims, cache_request)
         if cheapest:
@@ -1285,7 +1277,7 @@ def _send_warmup_request(api_url: str, model_name: str, api_key: str = "") -> No
         "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 5,
     }).encode()
-    headers: dict[str, str] = {"Content-Type": "application/json"}
+    headers: dict[str, str] = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
@@ -1831,8 +1823,15 @@ def cmd_run(args: argparse.Namespace) -> None:
                 sys.exit(1)
         from src.providers import provider_selection_tiers
 
+        # Vast.ai searches offers again during --capacity-wait: a GPU missing from this snapshot is not final.
+        wait_for_offer = False
+        if provider.info.name == "vast" and requested_gpu in LLM_GPU_TIERS and requested_gpu not in provider.info.gpu_tiers:
+            try:
+                wait_for_offer = parse_duration(getattr(args, "capacity_wait", "0")) > 0
+            except ValueError:
+                pass
         try:
-            if getattr(provider, "price_problem", None) is not None and requested_gpu:
+            if getattr(provider, "price_problem", None) is not None and requested_gpu and not wait_for_offer:
                 problem = provider.price_problem(requested_gpu, max_price)
                 if problem:
                     print(f"  {problem}")
@@ -1843,6 +1842,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         except ValueError as exc:
             print(f"  {exc}")
             sys.exit(1)
+        if wait_for_offer:
+            from src.providers import machine_tier
+
+            tiers_for_resolve = {**tiers_for_resolve, requested_gpu: machine_tier(requested_gpu, available=True)}
         if not tiers_for_resolve:
             print(f"  No {provider.info.display_name} GPU fits the max hourly price. Raise --max-price or set `max_price` in the provider config.")
             sys.exit(1)
@@ -2189,7 +2192,9 @@ def _apply_kv_profile(args: argparse.Namespace, image: str | None) -> None:
     if image is None:
         image = os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE
     cache = profile_cache(profile, kv_cache_types_for_image(image))
-    args.cache_type_k = args.cache_type_v = cache
+    for attr in ("cache_type_k", "cache_type_v"):
+        if getattr(args, attr, AUTO_CACHE_TYPE) == AUTO_CACHE_TYPE:  # an explicit --ctk/--ctv wins over the profile
+            setattr(args, attr, cache)
     print(f"  KV profile '{KV_PROFILES[profile][0]}' -> {cache} on this image")
 
 
@@ -2209,7 +2214,9 @@ def _apply_docker_image(cli_image: str, model_name: str = "", gguf_filename: str
 
         for note in image_warnings(model_name, gguf_filename, device, image):
             print(f"  ⚠ {note}")
-    if cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE:
+    # Also export when a later resolve would pick something else (config image replaced by the arch check).
+    if (cli_image or os.environ.get("MODSERVE_IMAGE") or image != DEFAULT_DOCKER_IMAGE
+            or image != resolve_docker_image(model_name, "", gguf_filename, engine, device)):
         os.environ["MODSERVE_IMAGE"] = image
     return image
 
@@ -2220,6 +2227,13 @@ _CACHE_HELP_K = "KV cache type for K (default: auto = best type the image suppor
 _CACHE_HELP_V = _CACHE_HELP_K.replace("for K", "for V")
 _IMAGE_HELP = "Docker image for llama-server (default: config `docker_image`; the default mainline image supports q8_0/q4_0/f16 KV only; turbo4/3/2 need a TurboQuant image)"
 _GPU_HELP = "GPU tier (default: auto). Modal/Colab: T4, L4, A10G, A100, A100-80GB, H100; RunPod/Vast.ai: e.g. RTX 4090, A100-80GB, H100"
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got {value}")
+    return number
 
 
 def _add_serve_args(parser: argparse.ArgumentParser) -> None:
@@ -2245,7 +2259,7 @@ def _add_serve_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ubatch-size", type=parse_ctx_size, default=DEFAULT_UBATCH_SIZE, help=f"Physical dispatch batch size (default: {DEFAULT_UBATCH_SIZE}; primary TTFT knob)")
     parser.add_argument("--dflash-model", "--hfd", default="", help="Hugging Face DFlash draft model (repo or repo:quant)")
     parser.add_argument("--spec-type", default="ngram-mod", help="Speculative decoding type (draft-dflash2 with a DFlash-2 drafter via --dflash-model; ngram-mod by default)")
-    parser.add_argument("--spec-draft-n-max", type=int, default=7, help="Maximum DFlash draft tokens (default: 7)")
+    parser.add_argument("--spec-draft-n-max", type=_positive_int, default=7, help="Maximum DFlash draft tokens (default: 7)")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
     parser.add_argument("--force", action="store_true", help="Skip GPU fit check")
     parser.add_argument("--max-price", default="", help="Max hourly GPU price in USD (RunPod/Vast.ai; default by GPU VRAM)")
@@ -2582,7 +2596,7 @@ def _wait_endpoint(base_url: str, api_key: str, timeout: float = 900) -> None:
     from src.agents import normalize_base_url
 
     request = urllib.request.Request(
-        normalize_base_url(base_url) + "/models", headers={"Authorization": f"Bearer {api_key}"}
+        normalize_base_url(base_url) + "/models", headers={"Authorization": f"Bearer {api_key}", "User-Agent": USER_AGENT}
     )
     print("  Waiting for the model to load...", flush=True)
     deadline = time.time() + timeout

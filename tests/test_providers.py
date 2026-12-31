@@ -819,3 +819,52 @@ def test_external_provider_run_refuses_custom_engine_without_api_key_placeholder
     assert code == 1
     out = capsys.readouterr().out
     assert "Could not build the server command" in out and "api_key" in out
+
+
+def test_remote_providers_never_download_the_drafter_locally(monkeypatch):
+    from src import engines
+    from src.providers import external_engine_serve_cmd
+
+    monkeypatch.setattr(engines, "_local_draft_path", lambda spec: pytest.fail("downloaded locally"))
+    cmd = external_engine_serve_cmd(
+        engines.LlamaCppEngine(), "o/m", "key", provider_display="RunPod", dflash_model="o/d:Draft-Q8_0.gguf",
+    )
+    assert cmd[cmd.index("-hfd") + 1] == "o/d:Q8_0" and "-md" not in cmd
+
+
+def test_context_suffixes_are_binary_and_positive():
+    from src.providers import parse_ctx_size
+
+    assert parse_ctx_size("128k") == 131072 and parse_ctx_size("1m") == 1048576
+    for bad in ("0", "-4k"):
+        with pytest.raises(ValueError):
+            parse_ctx_size(bad)
+
+
+def test_auto_gpu_prefers_headroom_over_a_tight_fit(monkeypatch):
+    from src import cli
+
+    tiers = {"small": {"vram": 24, "rank": 1}, "big": {"vram": 48, "rank": 2}}
+    monkeypatch.setattr(cli, "gpu_tiers_auto", lambda t: list(t.items()))
+    monkeypatch.setattr(cli, "_fit_with_cache", lambda *a, **k: ("q8_0", 20.0))  # 98% of 24 GB usable
+    assert cli.resolve_gpu_tier("", None, False, 18.0, tiers=tiers)[0] == "big"
+    assert cli.resolve_gpu_tier("", None, False, 18.0, tiers={"small": tiers["small"]})[0] == "small"
+
+
+@pytest.mark.parametrize("name", ["runpod", "vast"])
+def test_health_check_sends_its_own_user_agent(monkeypatch, name):
+    """Cloudflare in front of RunPod's proxy answers 403 (error 1010) to urllib's default User-Agent."""
+    import importlib
+    import urllib.request
+
+    module = importlib.import_module(f"src.providers.{name}")
+    seen = []
+
+    def fake(request, timeout=0):
+        seen.append(request.get_header("User-agent"))
+        raise OSError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    assert module._health_ok("https://x.example/health", "k") is False
+    assert seen == ["modserve"]
+

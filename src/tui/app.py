@@ -233,12 +233,17 @@ _PROVIDER_CHOICES = " | ".join(PROVIDERS)
 _STAR_TOKEN = "\x00STAR\x00"  # placeholder in cached row templates for _animate_rows()
 
 
+def _fallback_gpu(name: str) -> str:
+    """Modal's T4 where the provider has it; marketplaces without it stay on automatic."""
+    return "T4" if "T4" in PROVIDERS[name].info.gpu_tiers else ""
+
+
 def _gpu_timeout_fields(name: str, cfg: dict[str, Any]) -> tuple[Static, Horizontal]:
     """Shared "Default GPU / Timeout" row for a provider's settings section."""
     return (
         Static("Default GPU / Timeout", classes="field-label"),
         Horizontal(
-            Input(value=str(cfg.get("default_gpu", "T4")), placeholder="GPU (e.g. T4, L4)", id=f"{name}-gpu"),
+            Input(value=str(cfg.get("default_gpu", _fallback_gpu(name))), placeholder="GPU (e.g. T4, L4)", id=f"{name}-gpu"),
             Input(value=str(cfg.get("default_timeout", "4h")), placeholder="Timeout (e.g. 4h)", id=f"{name}-timeout"),
             classes="row-2",
         ),
@@ -574,7 +579,7 @@ class SettingsScreen(Screen[None]):
         for name in PROVIDERS:
             cfg = load_provider_config(name)
             cfg.update({
-                "default_gpu": self.query_one(f"#{name}-gpu", Input).value.strip() or "T4",
+                "default_gpu": self.query_one(f"#{name}-gpu", Input).value.strip() or _fallback_gpu(name),
                 "default_timeout": self.query_one(f"#{name}-timeout", Input).value.strip() or "4h",
             })
             if name in fallback_values:
@@ -2194,7 +2199,9 @@ class SessionPane(Vertical):
             if self._rc is not None:
                 return
             try:
-                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.api_key}"})
+                from src.providers import USER_AGENT
+
+                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.api_key}", "User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310 (the user's own endpoint)
                     if resp.status == 200:
                         self._ui(self._mark_ready)
@@ -3380,10 +3387,10 @@ class ModserveApp(App[None]):
         elif cmd in ("bin_repo", "binrepo"):
             self._set_bin_repo(arg)
         elif cmd == "provider":
-            if arg in PROVIDERS:
-                self._set_active_provider(arg)
+            if arg.lower() in PROVIDERS:
+                self._set_active_provider(arg.lower())
                 self._render_view()
-                self._check_provider_ready(arg)
+                self._check_provider_ready(arg.lower())
             else:
                 choices = ", ".join(PROVIDERS)
                 self.notify(

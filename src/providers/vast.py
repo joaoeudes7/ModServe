@@ -26,7 +26,6 @@ from . import (
     ProviderInfo,
     configured_max_price,
     default_max_price,
-    external_engine_serve_cmd,
     load_provider_config,
     machine_tier,
     min_cuda_for_image,
@@ -34,6 +33,8 @@ from . import (
     price_problem_for,
     save_provider_config,
     selection_tiers_for,
+    remote_serve_cmd,
+    USER_AGENT,
 )
 
 API_BASE = "https://console.vast.ai"
@@ -43,6 +44,8 @@ DEFAULT_PORT = 8080
 MIN_RELIABILITY = 0.98
 MIN_GPU_VRAM_GB = 16
 HEALTH_TIMEOUT_SECONDS = 900
+LOG_FETCH_ATTEMPTS = 6
+LOG_FETCH_DELAY_SECONDS = 1.5
 STATUS_POLL_SECONDS = 10
 HEALTH_POLL_SECONDS = 3
 SESSION_POLL_SECONDS = 1
@@ -51,6 +54,7 @@ SESSION_HEALTH_FAILURE_LIMIT = 3
 MAX_RENT_ATTEMPTS = 5
 CREATE_RECOVERY_SECONDS = 15
 TUNNEL_MARKER = "MODSERVE_TUNNEL="
+TUNNEL_FAILED = "failed"  # the instance printed an empty marker: it has no tunnel and never will
 TUNNEL_RE = re.compile(r"https://[A-Za-z0-9-]+\.trycloudflare\.com")
 VAST_SEARCH_LIMIT = 1000
 # Pinned cloudflared release + official GitHub release SHA256 digests (verified on instance download).
@@ -229,6 +233,13 @@ def _request(
         raise VastError(f"Vast.ai API returned invalid JSON (HTTP {status})", status=status) from exc
 
 
+def _spendable(user: dict[str, Any]) -> float | None:
+    """Prepaid funds show up as `credit` while `balance` stays 0; None when neither is reported."""
+    values = [_num(user.get(k)) for k in ("credit", "balance")]
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
 def search_offers(key: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
     data = _request("POST", "/api/v0/bundles/", key, payload=payload)
     offers = data.get("offers", []) if isinstance(data, dict) else []
@@ -263,6 +274,8 @@ def show_instance(key: str, instance_id: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     inst = data.get("instances")
+    if "instances" in data and not inst:  # Vast answers 200 {"instances": null} once the instance is gone
+        raise VastError(f"Vast.ai instance {instance_id} not found", status=404)
     return inst if isinstance(inst, dict) else data
 
 
@@ -291,16 +304,22 @@ def request_logs(key: str, instance_id: Any, tail: int = 4000) -> str:
     url = str(data.get("result_url") or "") if isinstance(data, dict) else ""
     if not url:
         return ""
-    try:
-        request = urllib.request.Request(url)
-        with _open_api(request, timeout=20) as response:  # noqa: S310
-            return response.read().decode("utf-8", "replace")
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return ""
+    for attempt in range(LOG_FETCH_ATTEMPTS):
+        try:
+            with _open_api(urllib.request.Request(url), timeout=20) as response:  # noqa: S310
+                return response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 404):  # the file is only uploaded a few seconds after the request
+                return ""
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            return ""
+        if attempt < LOG_FETCH_ATTEMPTS - 1:
+            time.sleep(LOG_FETCH_DELAY_SECONDS)
+    return ""
 
 
 def fetch_user(key: str) -> dict[str, Any]:
-    data = _request("GET", "/api/v0/users/current", key)
+    data = _request("GET", "/api/v0/users/current/", key)
     return data if isinstance(data, dict) else {}
 
 
@@ -345,15 +364,15 @@ def offer_gpu_tier(offer: dict[str, Any]) -> str:
         return "RTX 4060 Ti"
     if raw.startswith("RTX 3090"):
         return "RTX 3090"
-    if raw.startswith("RTX 4090"):
-        return "RTX 4090"
+    if raw.startswith("RTX 4090"):  # modded 48 GB cards are a different machine (and price) than the 24 GB tier
+        return "" if (_num(offer.get("gpu_ram")) or 0.0) > 30 * 1024 else "RTX 4090"
     if raw.startswith("RTX 5090"):
         return "RTX 5090"
     if raw == "A30" or raw.startswith("A30 "):
         return "A30"
     if raw == "A100" or raw.startswith("A100 "):
         vram_mb = _num(offer.get("gpu_ram")) or 0.0
-        return "A100-80GB" if vram_mb / 1024.0 >= 60 else "A100"
+        return "A100-80GB" if vram_mb / 1024.0 >= 75 else "A100"
     if raw.startswith("RTX A6000") or raw == "A6000":
         return "RTX A6000"
     if raw == "A40" or raw.startswith("A40 "):
@@ -419,7 +438,7 @@ def estimate_offer_cost(
     if adjust:
         new_storage: float | None = None
         if monthly is not None:
-            new_storage = monthly * requested_disk / 730.0
+            new_storage = monthly * requested_disk / 720.0  # Vast bills storage on a 720 h month
         elif storage is not None and priced_disk is not None and priced_disk > 0:
             new_storage = storage * requested_disk / priced_disk
         if new_storage is not None:
@@ -498,7 +517,7 @@ def _offer_meets_requirements(offer: dict[str, Any], requirements: OfferRequirem
     if reliability is None or reliability < requirements.min_reliability:
         return False
     vram_gb = _offer_vram_gb(offer)
-    if vram_gb < MIN_GPU_VRAM_GB:
+    if vram_gb < MIN_GPU_VRAM_GB - 0.1:  # "16 GB" cards report 16380 MB
         return False
     if requirements.required_vram_gb > 0 and vram_load(requirements.required_vram_gb, vram_gb) > 1.0:
         return False
@@ -596,36 +615,7 @@ def _session_label_pattern(sid: str) -> re.Pattern[str]:
 
 
 def build_serve_cmd(config: Any) -> list[str]:
-    """The engine command; llama.cpp uses LLAMA_API_KEY env, custom engines get {api_key} in argv."""
-    from src.engines import get_engine
-
-    engine = get_engine()
-    model = str(getattr(config, "model_id", "") or "")
-    gguf_filename = str(getattr(config, "gguf_filename", "") or "")
-    extra_args = str(getattr(config, "extra_args", "") or "")
-    endpoint_key = str(getattr(config, "api_key", "") or "").strip()
-    if engine.name == "llamacpp" and gguf_filename:
-        if gguf_filename.lower().endswith(".gguf"):
-            extra_args = " ".join(p for p in (f"--hf-file {shlex.quote(gguf_filename)}", extra_args.strip()) if p)
-        else:
-            model = f"{model}:{gguf_filename}"
-    return external_engine_serve_cmd(
-        engine,
-        model,
-        endpoint_key,
-        provider_display="Vast.ai",
-        port=int(getattr(config, "port", DEFAULT_PORT) or DEFAULT_PORT),
-        ctx_size=int(getattr(config, "ctx_size", 65536) or 65536),
-        ctk=str(getattr(config, "ctk", "q8_0") or "q8_0"),
-        ctv=str(getattr(config, "ctv", "q8_0") or "q8_0"),
-        batch_size=int(getattr(config, "batch_size", 8192) or 8192),
-        ubatch_size=int(getattr(config, "ubatch_size", 2048) or 2048),
-        ngl=int(getattr(config, "ngl", 999) or 999),
-        dflash_model=str(getattr(config, "dflash_model", "") or ""),
-        spec_type=str(getattr(config, "spec_type", "ngram-mod") or "ngram-mod"),
-        spec_draft_n_max=int(getattr(config, "spec_draft_n_max", 7) or 7),
-        extra_args=extra_args,
-    )
+    return remote_serve_cmd(config, provider_display="Vast.ai", default_port=DEFAULT_PORT)
 
 
 def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_path: str = "/health") -> str:
@@ -639,8 +629,8 @@ def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_
     destroy = (
         'D() { n=0; while [ "$n" -lt 5 ]; do '
         'curl -fsS --connect-timeout 10 --max-time 30 -X DELETE '
-        '-H "Authorization: Bearer $CONTAINER_API_KEY" '
-        '"https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" >/dev/null 2>&1 && return 0; '
+        '-H "Authorization: Bearer ${CONTAINER_API_KEY:-}" '
+        '"https://console.vast.ai/api/v0/instances/${CONTAINER_ID:-}/" >/dev/null 2>&1 && return 0; '
         'n=$((n+1)); sleep 10; done; kill -TERM 1 2>/dev/null || true; }; '
     )
     logging = (
@@ -665,11 +655,13 @@ def build_onstart(serve_cmd: list[str], *, port: int, timeout_secs: int, health_
         f'"https://github.com/cloudflare/cloudflared/releases/download/{version}/$CF" '
         '-o "$B" 2>>"$S" && printf \'%s  %s\\n\' "$SHA" "$B" | sha256sum -c - >/dev/null 2>&1 '
         '&& chmod +x "$B"; then '
-        f'(nohup "$B" tunnel --no-autoupdate --url http://127.0.0.1:{int(port)} >"$C" 2>&1 &); '
-        'else E; L "cloudflared download or checksum failed"; D; fi; '
-        'U=""; i=0; while [ $i -lt 45 ] && [ -z "$U" ]; do sleep 2; '
+        ':; else E; L "cloudflared download or checksum failed"; D; fi; '
+        'U=""; a=0; while [ $a -lt 3 ] && [ -z "$U" ]; do [ $a -gt 0 ] && sleep 20; '  # quick tunnels get HTTP 429
+        f'nohup "$B" tunnel --no-autoupdate --url http://127.0.0.1:{int(port)} >"$C" 2>&1 & CP=$!; '
+        'i=0; while [ $i -lt 30 ] && [ -z "$U" ]; do sleep 2; '
         'U=$(grep -o "https://[a-z0-9-]*\\.trycloudflare\\.com" "$C" 2>/dev/null | head -1); '
-        'i=$((i+1)); done; '
+        'i=$((i+1)); kill -0 $CP 2>/dev/null || break; done; '
+        '[ -z "$U" ] && kill $CP 2>/dev/null; a=$((a+1)); done; '
         'E; '
         f'L "{TUNNEL_MARKER}$U"'
     )
@@ -727,7 +719,7 @@ def build_search_payload(
         "disk_space": {"gte": requirements.disk_gb},
         # Search prices include storage for this allocation (docs: pass disk size so dph_total includes it).
         "allocated_storage": requirements.disk_gb,
-        "gpu_name": {"in": names},
+        "gpu_name": {"in": list(dict.fromkeys(names))},
         "order": [["dph_total", "asc"]],
     }
     if requirements.required_vram_gb > 0:
@@ -802,7 +794,9 @@ def _unavailable_error(exc: VastError) -> bool:
 
 
 def _health_ok(url: str, endpoint_key: str) -> bool:
-    headers = {"Authorization": f"Bearer {endpoint_key}"} if endpoint_key else {}
+    headers = {"User-Agent": USER_AGENT}
+    if endpoint_key:
+        headers["Authorization"] = f"Bearer {endpoint_key}"
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
@@ -820,12 +814,25 @@ def _tunnel_url_from_logs(key: str, instance_id: Any) -> str:
         return ""
     marker = text.rfind(TUNNEL_MARKER)
     if marker >= 0:
-        line = text[marker + len(TUNNEL_MARKER):].splitlines()[0].strip()
+        line = text[marker + len(TUNNEL_MARKER):].partition("\n")[0].strip()
         match = TUNNEL_RE.search(line)
         if match:
             return match.group(0)
+        if not line:
+            return TUNNEL_FAILED
     match = TUNNEL_RE.search(text)
     return match.group(0) if match else ""
+
+
+def _startup_stage(status: str, url: str) -> str:
+    """What a booting instance is doing, "" before Vast reports anything."""
+    if url:
+        return "downloading and loading the model"
+    if status == "running":
+        return "starting the server and opening the tunnel"
+    if status == "loading":
+        return "pulling the Docker image"
+    return ""
 
 
 def _wait_for_ready(
@@ -842,25 +849,52 @@ def _wait_for_ready(
     last_log = 0.0
     url = ""
     status = ""
+    missing = 0
+    started, stage = time.time(), ""
     while time.time() < ready_deadline:
         now = time.time()
         if now - last_status >= STATUS_POLL_SECONDS:
             last_status = now
             try:
                 inst = show_instance(key, instance_id)
+                missing = 0
                 status = str(inst.get("actual_status") or status)
                 if status in ("exited", "unknown", "offline"):
                     return False, url, status
             except VastError as exc:
                 if exc.status == 404:
-                    return False, url, "gone"
+                    missing += 1
+                    if missing >= 2:  # a just-rented instance may not be visible on the first read
+                        return False, url, "gone"
         if not url and now - last_log >= 5:
             last_log = now
             url = _tunnel_url_from_logs(key, instance_id)
+            if url == TUNNEL_FAILED:
+                return False, "", "no tunnel"
+        current = _startup_stage(status, url)
+        if current and current != stage:
+            stage = current
+            print(f"  … {stage} ({time.time() - started:.0f}s)", flush=True)
         if url and _health_ok(url + health_path, endpoint_key):
             return True, url, status or "running"
         time.sleep(min(HEALTH_POLL_SECONDS, max(0.0, ready_deadline - time.time())))
     return False, url, "timeout"
+
+
+_LOG_NOISE_RE = re.compile(r"^(Get:|Hit:|Unpacking|Setting up|Preparing|Selecting|Reading|Building)|already the newest")
+
+
+def _print_log_tail(key: str, instance_id: Any, endpoint_key: str, lines: int = 8) -> None:
+    """Show why an instance failed: its logs are lost once it is destroyed."""
+    try:
+        text = request_logs(key, instance_id, tail=200)
+    except VastError:
+        return
+    useful = [line for line in text.splitlines() if line.strip() and not _LOG_NOISE_RE.search(line)]
+    if useful:
+        print("  Last instance log lines:", flush=True)
+        for line in useful[-lines:]:
+            print(f"    {_scrub(_scrub(line, key), endpoint_key)[:200]}", flush=True)
 
 
 def _destroy_instance_quietly(key: str, instance_id: Any) -> bool:
@@ -956,9 +990,10 @@ class VastProvider:
         if not key:
             return {}
         try:
-            data = fetch_user(key)
-            amount = float(data["balance"])
+            amount = _spendable(fetch_user(key))
         except Exception:
+            return {}
+        if amount is None:
             return {}
         return {"balance": f"${amount:.2f}"}
 
@@ -1063,7 +1098,7 @@ class VastProvider:
         except VastError as exc:
             print(f"  {exc}")
             return
-        amount = _num(data.get("balance"))
+        amount = _spendable(data)
         if amount is not None:
             print(f"  Vast.ai account balance: ${amount:.2f}")
         else:
@@ -1360,6 +1395,7 @@ class VastProvider:
                         print("  Startup health check timed out; destroying the instance.", flush=True)
                     else:
                         print(f"  Instance ended before becoming healthy ({status}); destroying it.", flush=True)
+                    _print_log_tail(key, instance_id, endpoint_key)
                     if not _destroy_instance_quietly(key, instance_id):
                         # Keep tracking this instance (the finally block retries the destroy); never rent another.
                         print(

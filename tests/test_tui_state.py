@@ -381,10 +381,10 @@ def test_save_global_settings_image_ctx_and_extra_args(tmp_path, monkeypatch) ->
 
     monkeypatch.setenv("MODSERVE_CONFIG_PATH", str(tmp_path / "config.json"))
     assert get_docker_image() == DEFAULT_DOCKER_IMAGE
-    assert get_default_ctx_size() == "220k" and get_extra_args() == ""
+    assert get_default_ctx_size() == "220000" and get_extra_args() == ""
     save_global_settings("modal", docker_image="me/llama:custom", ctx_size="128k", extra_args="--jinja --rope-scaling yarn")
     assert get_docker_image() == "me/llama:custom"
-    assert parse_ctx_size(get_default_ctx_size()) == 128000
+    assert parse_ctx_size(get_default_ctx_size()) == 131072
     assert get_extra_args() == "--jinja --rope-scaling yarn"
     assert LlamaCppEngine().serve_cmd("m/x", extra_args=get_extra_args())[-3:] == ["--jinja", "--rope-scaling", "yarn"]
     save_global_settings("modal", docker_image=DEFAULT_DOCKER_IMAGE, ctx_size="220k", extra_args="")

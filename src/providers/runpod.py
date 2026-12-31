@@ -10,7 +10,6 @@ import math
 import os
 import re
 import secrets
-import shlex
 import signal
 import sys
 import time
@@ -26,7 +25,6 @@ from . import (
     CostEstimate,
     ProviderInfo,
     configured_max_price,
-    external_engine_serve_cmd,
     load_provider_config,
     machine_tier,
     min_cuda_for_image,
@@ -34,6 +32,8 @@ from . import (
     price_problem_for,
     save_provider_config,
     selection_tiers_for,
+    remote_serve_cmd,
+    USER_AGENT,
 )
 
 API_BASE = "https://api.runpod.io/v2"
@@ -48,6 +48,7 @@ CATALOG_TTL_SECONDS = 60
 DEFAULT_TIMEOUT_SECS = 14400
 CAPACITY_POLL_SECONDS = 10
 RATE_LIMIT_RETRIES = 5
+MAX_RETRY_AFTER_SECONDS = 60
 # stopAt stops (does not terminate) the Pod, and the in-Pod watchdog only starts
 # after the container starts (scheduling/image pull). Keep stopAt well after it.
 STOP_AT_MARGIN_SECONDS = 30 * 60
@@ -227,11 +228,12 @@ def _request(
                 body = exc.read().decode("utf-8", "replace")
             except Exception:
                 pass
-            if exc.code == 429 and attempt < RATE_LIMIT_RETRIES:
+            delay = _retry_after_seconds(exc, attempt) if exc.code == 429 else 0.0
+            # An exhausted hour/day window asks for minutes: fail instead of hanging while a Pod bills.
+            if exc.code == 429 and attempt < RATE_LIMIT_RETRIES and delay <= MAX_RETRY_AFTER_SECONDS:
                 stop = _RUN_STOP.get()
                 if method == "POST" and stop is not None and stop[0]:
                     raise _Stopped(stop[0])
-                delay = _retry_after_seconds(exc, attempt)
                 attempt += 1
                 if method == "POST" and stop is not None:
                     token = _RETRY_SLEEPING.set(True)
@@ -444,36 +446,7 @@ def build_pod_request(
 
 
 def build_serve_cmd(config: Any) -> list[str]:
-    """The engine command; llama.cpp gets LLAMA_API_KEY only in env, custom engines get {api_key} in argv."""
-    from src.engines import get_engine
-
-    engine = get_engine()
-    model = str(getattr(config, "model_id", "") or "")
-    gguf_filename = str(getattr(config, "gguf_filename", "") or "")
-    extra_args = str(getattr(config, "extra_args", "") or "")
-    endpoint_key = str(getattr(config, "api_key", "") or "").strip()
-    if engine.name == "llamacpp" and gguf_filename:
-        if gguf_filename.lower().endswith(".gguf"):
-            extra_args = " ".join(p for p in (f"--hf-file {shlex.quote(gguf_filename)}", extra_args.strip()) if p)
-        else:
-            model = f"{model}:{gguf_filename}"
-    return external_engine_serve_cmd(
-        engine,
-        model,
-        endpoint_key,
-        provider_display="RunPod",
-        port=int(getattr(config, "port", DEFAULT_PROXY_PORT) or DEFAULT_PROXY_PORT),
-        ctx_size=int(getattr(config, "ctx_size", 65536) or 65536),
-        ctk=str(getattr(config, "ctk", "q8_0") or "q8_0"),
-        ctv=str(getattr(config, "ctv", "q8_0") or "q8_0"),
-        batch_size=int(getattr(config, "batch_size", 8192) or 8192),
-        ubatch_size=int(getattr(config, "ubatch_size", 2048) or 2048),
-        ngl=int(getattr(config, "ngl", 999) or 999),
-        dflash_model=str(getattr(config, "dflash_model", "") or ""),
-        spec_type=str(getattr(config, "spec_type", "ngram-mod") or "ngram-mod"),
-        spec_draft_n_max=int(getattr(config, "spec_draft_n_max", 7) or 7),
-        extra_args=extra_args,
-    )
+    return remote_serve_cmd(config, provider_display="RunPod", default_port=DEFAULT_PROXY_PORT)
 
 
 def _safe_sid(sid: str) -> str:
@@ -532,7 +505,9 @@ def _create_pod_with_recovery(key: str, payload: dict[str, Any], pod_name: str) 
 
 
 def _health_ok(url: str, endpoint_key: str) -> bool:
-    headers = {"Authorization": f"Bearer {endpoint_key}"} if endpoint_key else {}
+    headers = {"User-Agent": USER_AGENT}
+    if endpoint_key:
+        headers["Authorization"] = f"Bearer {endpoint_key}"
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
@@ -766,7 +741,7 @@ class RunPodProvider:
         )
 
     def _disk_gb(self) -> int:
-        return int(load_provider_config("runpod").get("disk_gb") or DEFAULT_DISK_GB)
+        return max(1, int(load_provider_config("runpod").get("disk_gb") or DEFAULT_DISK_GB))
 
     def _catalog_stale(self, tiers: list[str]) -> bool:
         """True when the catalog must be refreshed before trusting prices."""
@@ -816,6 +791,8 @@ class RunPodProvider:
             gpu_label = str(gpu.get("id", "?")) if isinstance(gpu, dict) else "?"
             cost = pod.get("cost")
             cost_label = f"${float(cost):.2f}/h" if isinstance(cost, (int, float)) else "?"
+            if status in ("EXITED", "TERMINATED"):  # the API keeps reporting the rate of a stopped Pod
+                cost_label = "-"
             print(f"  {pod_id:22s}  {status:12s}  {gpu_label:34s}  {cost_label:8s}  {name}")
 
     def cancel(self, sid: str) -> None:
@@ -1013,6 +990,8 @@ class RunPodProvider:
                                     flush=True,
                                 )
                                 continue
+                            if exc.status == 403:  # no access / missing scope: waiting cannot fix it
+                                raise
                             capacity_exc = exc
                             break
                         raise

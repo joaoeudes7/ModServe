@@ -119,7 +119,7 @@ modserve open --provider runpod --session <pod-id-or-session>
 ```
 
 - `run` refreshes the GPU catalog/prices, enforces a max hourly price, builds the Docker image and server command, creates one Pod, waits for its health endpoint, prints the public URL (`https://<pod-id>-<port>.proxy.runpod.net`), and deletes the Pod on normal exit, timeout, Ctrl+C, SIGTERM/SIGHUP or a failed health check. An in-Pod watchdog also attempts deletion at the timeout.
-- The proxy URL is public, so an endpoint API key is mandatory. `run` generates one if `--api-key`/`MODSERVE_API_KEY` is empty and passes it as `LLAMA_API_KEY`; `--hf-token` becomes `HF_TOKEN`.
+- The proxy URL is public, so an endpoint API key is mandatory. `run` generates one if `--api-key`/`MODSERVE_API_KEY` is empty and passes it as `LLAMA_API_KEY`; `--hf-token` becomes `HF_TOKEN` only for gated or private repos.
 - Prices come from the live catalog (secure price, else community). Default ceilings are $0.80/h for ≤24 GB VRAM, $1.50/h for ≤48 GB and $4.00/h above that. Override with `--max-price USD` or `max_price` in the RunPod provider config / global config.
 - `--fallback-gpu`/`auto` tries other fitting, available GPUs when placement fails with 400/403. `deploy`, `extend` and `--keep-alive` are not supported: a Pod keeps billing until deleted, and `run` manages the Pod while it is alive.
 - GPU tiers: RTX 3090, RTX 4090, RTX 5090, RTX A6000, A30, A40, L40S, A100-80GB, H100. Tiers missing from the live catalog are dropped.
@@ -289,7 +289,7 @@ Before allocating anything, `run` checks that the model and drafter files exist 
 | `--session` | | `current` | Session name for concurrent models |
 | `--suffix` | | `""` | Deployment suffix (changes base URL) |
 | `--port` | | `8080` | Container port (`1–65535`) |
-| `--ctx-size` | | config `ctx_size`, else `220000` | Context window in tokens (supports `K` suffix) |
+| `--ctx-size` | | config `ctx_size`, else `220000` | Context window in tokens (`k`/`m` suffixes are binary: `128k` = 131072) |
 | `--cache-type-k` | `--ctk` | `auto` | KV cache type for K: best the image supports (`turbo4/3/2` need a TurboQuant image) |
 | `--cache-type-v` | `--ctv` | `auto` | KV cache type for V, same rules as K |
 | `--kv-profile` | | `auto` | `auto`, `quality`, `balanced`, `low`, `min`, resolved against the image |

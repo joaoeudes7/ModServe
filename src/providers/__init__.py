@@ -5,6 +5,7 @@ import json
 import math
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 import tempfile
@@ -58,15 +59,19 @@ class ImagePreset:
 
 # Single source of truth: add a row here to expose a new image in the CLI, TUI and auto-select.
 # Non-turbo images only support standard KV types (f16, q8_0, q4_0...).
+# Mainline removed these in favour of --load-mode, which older/cached builds lack: send neither.
+_UPSTREAM_DROP = ("--no-mmap", "--mlock")
+
 IMAGE_PRESETS: tuple[ImagePreset, ...] = (
-    ImagePreset("llama.cpp upstream CUDA (default, q8_0/q4_0 KV)", UPSTREAM_CUDA_IMAGE, short="upstream", arch_source=_ARCH_UPSTREAM),
+    ImagePreset("llama.cpp upstream CUDA (default, q8_0/q4_0 KV)", UPSTREAM_CUDA_IMAGE, short="upstream", drop_flags=_UPSTREAM_DROP, arch_source=_ARCH_UPSTREAM),
     ImagePreset("TurboQuant CUDA 12 (turbo KV, May build)", TURBO_CUDA_IMAGE, short="turbo May", kv_cache_types=TURBO_KV_TYPES, arch_source=_ARCH_TURBO),
     ImagePreset("TurboQuant CUDA 12.8 (turbo KV, newer: Aug build)", TURBO_CUDA_NEWER_IMAGE, short="turbo Aug", kv_cache_types=TURBO_KV_TYPES, arch_source=_ARCH_TURBO_NEWER),
-    ImagePreset("llama.cpp upstream CPU (slow, no GPU)", "ghcr.io/ggml-org/llama.cpp:server", device="cpu", arch_source=_ARCH_UPSTREAM),
+    ImagePreset("llama.cpp upstream CPU (slow, no GPU)", "ghcr.io/ggml-org/llama.cpp:server", device="cpu", drop_flags=_UPSTREAM_DROP, arch_source=_ARCH_UPSTREAM),
     ImagePreset(
         "llama.cpp upstream CUDA (Muse Glimmer; needs mainline llama.cpp)",
         UPSTREAM_CUDA_IMAGE,
         match=("muse-glimmer", "muse glimmer"),
+        drop_flags=_UPSTREAM_DROP,
         arch_source=_ARCH_UPSTREAM,
     ),
     ImagePreset(
@@ -245,10 +250,10 @@ MACHINE_SPECS: dict[str, MachineSpec] = {
     "A100": MachineSpec(40, 4, 1555, 312, "Ampere sm80"),
     "RTX 4090": MachineSpec(24, 4, 1008),
     "RTX A6000": MachineSpec(48, 4, 768),
-    "A40": MachineSpec(48, 4, 696),
+    "A40": MachineSpec(45, 4, 696),  # marketplace cards report ~45 GB usable of the nominal 48
     "A100-80GB": MachineSpec(80, 5, 2039, 312, "Ampere sm80"),
     "RTX 5090": MachineSpec(32, 5, 1792),
-    "L40S": MachineSpec(48, 5, 864),
+    "L40S": MachineSpec(45, 5, 864),  # same: ECC leaves 46068 MB
     "H100": MachineSpec(80, 6, 3350, 989, "Hopper sm90"),
 }
 
@@ -299,9 +304,11 @@ def configured_max_price(provider_name: str, override: str = "") -> float | None
     """Explicit max hourly price from CLI override, provider config or global config; None = default."""
     raw = str(override or "").strip()
     if not raw and provider_name:
-        raw = str(load_provider_config(provider_name).get("max_price") or "").strip()
+        value = load_provider_config(provider_name).get("max_price")
+        raw = "" if value is None else str(value).strip()
     if not raw:
-        raw = str(load_config().get("max_price") or "").strip()
+        value = load_config().get("max_price")
+        raw = "" if value is None else str(value).strip()
     if not raw:
         return None
     try:
@@ -400,8 +407,8 @@ def auto_gpu_order(provider_name: str, tiers: dict[str, dict[str, Any]]) -> list
 
 
 def min_cuda_for_image(image: str) -> str:
-    """CUDA runtime the Docker image needs; upstream server-cuda needs 12.1, newer TurboQuant 12.8."""
-    return "12.8" if image == TURBO_CUDA_NEWER_IMAGE else "12.1"
+    """CUDA runtime the Docker image needs; upstream server-cuda and newer TurboQuant are built with 12.8."""
+    return "12.8" if image.split("@")[0] in (UPSTREAM_CUDA_IMAGE, TURBO_CUDA_NEWER_IMAGE) else "12.1"
 
 
 def external_engine_serve_cmd(
@@ -414,6 +421,8 @@ def external_engine_serve_cmd(
 ) -> list[str]:
     """Build `serve_cmd` for a public-proxy provider: custom engines must pass the endpoint key in argv."""
     api_key_arg = endpoint_key if engine.name == "custom" else ""
+    if engine.name == "llamacpp":  # the server runs elsewhere: never download the drafter to this machine
+        options["local_draft"] = False
     cmd = engine.serve_cmd(model, api_key_arg, **options)
     if engine.name == "custom":
         if not endpoint_key:
@@ -426,6 +435,42 @@ def external_engine_serve_cmd(
                 f"Custom engine command must include {{api_key}} so {provider_display}'s public proxy is authenticated."
             )
     return cmd
+
+
+def remote_serve_cmd(config: Any, *, provider_display: str, default_port: int) -> list[str]:
+    """Engine command of a session on a rented machine (llama.cpp gets LLAMA_API_KEY in env, not argv)."""
+    from src.engines import get_engine
+
+    def text(name: str, default: str = "") -> str:
+        return str(getattr(config, name, "") or default)
+
+    def number(name: str, default: int) -> int:
+        return int(getattr(config, name, default) or default)
+
+    engine = get_engine()
+    model, gguf_filename, extra_args = text("model_id"), text("gguf_filename"), text("extra_args")
+    if engine.name == "llamacpp" and gguf_filename:
+        if gguf_filename.lower().endswith(".gguf"):
+            extra_args = " ".join(p for p in (f"--hf-file {shlex.quote(gguf_filename)}", extra_args.strip()) if p)
+        else:
+            model = f"{model}:{gguf_filename}"
+    return external_engine_serve_cmd(
+        engine,
+        model,
+        text("api_key").strip(),
+        provider_display=provider_display,
+        port=number("port", default_port),
+        ctx_size=number("ctx_size", 65536),
+        ctk=text("ctk", "q8_0"),
+        ctv=text("ctv", "q8_0"),
+        batch_size=number("batch_size", 8192),
+        ubatch_size=number("ubatch_size", 2048),
+        ngl=number("ngl", 999),
+        dflash_model=text("dflash_model"),
+        spec_type=text("spec_type", "ngram-mod"),
+        spec_draft_n_max=number("spec_draft_n_max", 7),
+        extra_args=extra_args,
+    )
 
 
 @dataclass(frozen=True)
@@ -638,15 +683,19 @@ def get_docker_image() -> str:
     return value.strip() if isinstance(value, str) and value.strip() else DEFAULT_DOCKER_IMAGE
 
 
-DEFAULT_CTX_LABEL = "220k"
+DEFAULT_CTX_LABEL = "220000"
+# For requests to session endpoints: Cloudflare in front of RunPod's proxy bans urllib's default (403, error 1010).
+USER_AGENT = "modserve"
 
 
 def parse_ctx_size(value: str) -> int:
-    """"128k" -> 128000, "65536" -> 65536 (raises ValueError when malformed)."""
+    """"128k" -> 131072, "1m" -> 1048576, "65536" -> 65536 (raises ValueError when malformed)."""
     value = value.strip().lower()
-    if value.endswith("k"):
-        return int(value[:-1]) * 1000
-    return int(value)
+    scale = {"k": 1024, "m": 1024 * 1024}.get(value[-1:])
+    number = int(value[:-1]) * scale if scale else int(value)
+    if number <= 0:
+        raise ValueError(f"must be positive: {value!r}")
+    return number
 
 
 def get_default_ctx_size() -> str:
@@ -1000,6 +1049,7 @@ __all__ = [
     "default_cost_estimate",
     "default_max_price",
     "external_engine_serve_cmd",
+    "remote_serve_cmd",
     "format_cost_estimate",
     "max_price_limit",
     "min_cuda_for_image",

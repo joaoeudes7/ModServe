@@ -397,7 +397,6 @@ class ColabProvider:
 
         self._stop_all_sessions()
         record = {
-            "provider": "colab", "model_id": config.model_id, "gpu": config.gpu_tier, "timeout": config.timeout_secs,
             "ctx_size": config.ctx_size, "api_key": config.api_key, "pid": os.getpid(), "url": "", "suffix": "",
         }
         # Registered before `colab new`, so a parallel launch never takes this session for an orphan.

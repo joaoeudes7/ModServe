@@ -227,3 +227,16 @@ def gguf_total_size(repo: str, filename: str, token: str | None = None) -> float
         return float(sum(parts)) or None
     except Exception:
         return None
+
+
+def resolve_quant_file(repo: str, tag: str, token: str | None = None) -> str:
+    """The model file behind a `repo:Q4_K_M` quant tag (llama.cpp's `-hf` form); "" when unknown."""
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi(token=token or None).model_info(repo, files_metadata=True, timeout=20)
+        models = group_repo_files([(s.rfilename, getattr(s, "size", 0) or 0) for s in (info.siblings or [])]).models
+    except Exception:
+        return ""
+    wanted = tag.upper()
+    return next((c.filename for c in models if wanted in (c.quant, norm_quant(c.quant))), "")

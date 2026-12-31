@@ -76,7 +76,7 @@ Cost is compared inside one provider only (USD vs CU are not mixed).
 | Column | Source |
 |---|---|
 | `< A100 40G ★ >` | `effective_machine()`; ★ = automatic pick, no star = chosen with ◀ ▶ |
-| `FIT (GB)` | `fit_life()`: bar = headroom, text = `need/usable GB`; green ≤70 %, yellow ≤100 %, red = no fit |
+| `FIT (GB)` | `fit_life()`: bar = headroom, text = `need/usable GB`; green ≤90 %, yellow ≤100 %, red = no fit |
 | `VALUE` | `cost_benefit()` |
 | `IMAGE` | `resolve_docker_image()` (only with `docker_image: auto`) |
 

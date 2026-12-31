@@ -83,8 +83,8 @@ class TestLlamaCppEngine:
         assert cmd[cmd.index("--cache-type-k") + 1] == "turbo4"
         assert cmd[cmd.index("--cache-type-v") + 1] == "turbo4"
         assert "--flash-attn" in cmd
-        assert "--no-mmap" in cmd
-        assert "--mlock" in cmd
+        assert "--no-mmap" not in cmd  # removed from mainline llama.cpp (--load-mode)
+        assert "--mlock" not in cmd
         assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
         assert "--cache-prompt" in cmd
         assert cmd[cmd.index("--cache-reuse") + 1] == "256"

@@ -31,6 +31,15 @@ def _local_draft_path(spec: str) -> str:
         return ""
 
 
+def _hub_draft_spec(spec: str) -> str:
+    """`repo:name-Q8_0.gguf` -> `repo:Q8_0`, the form llama-server's `-hfd` downloads by itself."""
+    if not spec.lower().endswith(".gguf") or ":" not in spec:
+        return spec
+    repo, filename = spec.rsplit(":", 1)
+    quants = re.findall(r"(?<![A-Za-z0-9])((?:IQ|Q)\d(?:_[A-Z0-9]+)*|BF16|F16|F32)(?![A-Za-z0-9])", filename, re.IGNORECASE)
+    return f"{repo}:{quants[-1]}" if quants else spec
+
+
 def _bundle_src(img: modal.Image) -> modal.Image:
     return img.add_local_dir(
         pathlib.Path(__file__).parent,
@@ -141,6 +150,7 @@ class LlamaCppEngine(Engine):
         spec_type: str = "ngram-mod",
         spec_draft_n_max: int = 7,
         extra_args: str = "",
+        local_draft: bool = True,
     ) -> list[str]:
         _is_local = model.startswith(("/", ".", "~"))
         preset = image_preset_for(os.environ.get("MODSERVE_IMAGE") or DEFAULT_DOCKER_IMAGE)
@@ -170,7 +180,9 @@ class LlamaCppEngine(Engine):
         else:
             cmd += ["-hf", model]
         if dflash_model:
-            draft_path = _local_draft_path(dflash_model)
+            draft_path = _local_draft_path(dflash_model) if local_draft else ""
+            if not local_draft:
+                dflash_model = _hub_draft_spec(dflash_model)
             cmd += (["-md", draft_path] if draft_path else ["-hfd", dflash_model]) + ["--spec-draft-n-max", str(spec_draft_n_max)]
         cmd += ["--spec-type", spec_type]
         if api_key:
